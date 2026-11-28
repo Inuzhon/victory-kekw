@@ -326,9 +326,9 @@ fork has always had; its options:
 
 | Option | What |
 |---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation ready but off |
+| *(none)* | Series X profile, 2560x1440, DLSS Quality, no frame rate cap, frame generation off |
 | `-FrameGen`, `-FrameGenX 4` | frame generation on from the start, 2 to 6 frames shown for each one rendered |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
+| `-Dlss off` / `dlaa` / `balanced` / `performance` / `ultraperformance` | the title's own upscaling, or another DLSS mode (ultra performance renders at 1/3 and is much faster, softer) |
 | `-Fps 60` | a frame rate cap (30 is the title's own) |
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
