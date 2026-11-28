@@ -629,8 +629,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        // As many workers as processors (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
-        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
+        // As many workers as processors (`VICTORY_DSTORAGE_WORKERS=<n>`: at most that many),
+        // below normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
         // 2026-11-27). While a scene streams in, all of them unpack at once: in a crowded
         // cutscene (timeline tl5, 176 s into a new game, 62 ms a frame) 16 workers ran 10 ms
         // a frame each beside 8 listing threads of 20 ms, and the threads a frame waits for
@@ -639,28 +639,50 @@ fn scheduler() -> Option<&'static Scheduler> {
         // runs above normal (`runtime::ahead_of_other_programs`), so they still come before
         // other programs' threads.
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let all = std::thread::available_parallelism().map_or(4, |n| n.get());
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+            Some(n) if n > 0 => (n as usize).min(all),
+            _ => all,
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(move || {
-                        #[cfg(windows)]
-                        if priority != 0 {
-                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                            // SAFETY: this thread's own priority.
-                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                        }
-                        work(scheduler)
-                    })
-                    .is_ok()
-            })
-            .count();
+        let spawn = move |i: usize| {
+            std::thread::Builder::new()
+                .name(format!("dstorage {i}"))
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
+                    work(scheduler)
+                })
+                .is_ok()
+        };
+        let started = (0..workers).filter(|&i| spawn(i)).count();
         tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
+        // `VICTORY_DSTORAGE_WORKERS_AFTER=<seconds>`: with fewer workers asked for, the rest of
+        // them (one a CPU thread) are started that long after the first read, past the start,
+        // so that streaming in play is not left to the few.
+        let after = std::env::var("VICTORY_DSTORAGE_WORKERS_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s >= 0.0);
+        if let Some(after) = after
+            && workers < all
+        {
+            let _ = std::thread::Builder::new()
+                .name("dstorage grow".to_owned())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs_f32(after));
+                    let more = (workers..all).filter(|&i| spawn(i)).count();
+                    tracing::info!(
+                        workers = workers + more,
+                        after,
+                        "dstorage: workers, the rest started"
+                    );
+                });
+        }
     });
     Some(scheduler)
 }
