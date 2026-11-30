@@ -3,14 +3,16 @@
 //! An `XDAT` index after the program header lists blobs stored around the
 //! bitcode; one or more of them hold native programs, zlib-packed (a vertex
 //! shader can carry two: compiled for use with and without a geometry
-//! shader). Layout as observed in shipped titles (index offsets are relative
-//! to the part data):
+//! shader). Some programs (the text ones shipped in the executable) are
+//! stored uncompressed instead. Layout as observed in shipped titles (index
+//! offsets are relative to the part data):
 //!
 //! ```text
 //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
 //!               u32 kind, u32 offset, u32 size
 //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
 //!               zlib stream
+//! kind 0x0c     the program itself, an "FSSM" blob with no wrapper
 //! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
 //! payload +0x00 u64 graphics slot count (6)
 //!         +0x08 u64 record offsets: LS HS ES GS VS PS (0x08..0x30),
@@ -65,7 +67,8 @@
 //!
 //! Other kinds seen: 0x07 program header + bitcode (or a stub when stripped),
 //! 0x0a `xbop` (compiler options), 0x0e a table not decoded yet, 0x10 and
-//! 0x12 16-byte blobs (0x10 is the shader hash).
+//! 0x12 16-byte blobs (0x10 is the shader hash). A 0x0c blob that does not
+//! begin with `FSSM` is left alone, like any other kind we do not decode.
 //! Unknown versions are rejected so a format change shows up as an error.
 
 use crate::ShaderError::{self, Malformed};
@@ -74,6 +77,8 @@ use crate::dxbc::{u32_at, u64_at};
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
 const KIND_NATIVE: u32 = 0x0d;
+/// Native programs that are stored without the `XBCH` wrapper.
+const KIND_NATIVE_UNPACKED: u32 = 0x0c;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
 const FSSM_VERSION: u32 = 0x101;
@@ -437,13 +442,18 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        if kind != KIND_NATIVE && kind != KIND_NATIVE_UNPACKED {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        if kind == KIND_NATIVE {
+            out.extend(programs(&unpack(blob)?)?);
+        } else if blob.starts_with(b"FSSM") {
+            out.extend(programs(blob)?);
+        }
     }
     Ok(out)
 }
@@ -1193,6 +1203,64 @@ mod tests {
             .map(|p| p.stage)
             .collect();
         assert_eq!(stages, [HwStage::Es, HwStage::Vs]);
+    }
+
+    #[test]
+    fn reads_an_uncompressed_fssm() {
+        let native = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
+        let data = part(&[(0x12, &[0; 16]), (KIND_NATIVE_UNPACKED, &native)]);
+        let found = native_programs(&data).unwrap();
+        assert_eq!(
+            native_programs(&part(&[(KIND_NATIVE, &xbch(&native))])).unwrap(),
+            found
+        );
+        let stages: Vec<_> = found.iter().map(|p| p.stage).collect();
+        assert_eq!(stages, [HwStage::Vs, HwStage::Ps]);
+        assert_eq!(found[0].code, VS_CODE);
+        assert_eq!(found[1].code, PS_CODE);
+    }
+
+    #[test]
+    fn reads_uncompressed_and_packed_programs_together() {
+        let plain = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let packed = xbch(&fssm(&[(HwStage::Ps, &PS_CODE)]));
+        let data = part(&[(KIND_NATIVE_UNPACKED, &plain), (KIND_NATIVE, &packed)]);
+        let stages: Vec<_> = native_programs(&data)
+            .unwrap()
+            .iter()
+            .map(|p| p.stage)
+            .collect();
+        assert_eq!(stages, [HwStage::Vs, HwStage::Ps]);
+    }
+
+    #[test]
+    fn leaves_an_uncompressed_record_of_unknown_content_alone() {
+        let packed = xbch(&fssm(&[(HwStage::Cs, &VS_CODE)]));
+        let data = part(&[
+            (KIND_NATIVE_UNPACKED, b"not an FSSM program"),
+            (KIND_NATIVE, &packed),
+        ]);
+        let stages: Vec<_> = native_programs(&data)
+            .unwrap()
+            .iter()
+            .map(|p| p.stage)
+            .collect();
+        assert_eq!(stages, [HwStage::Cs]);
+    }
+
+    #[test]
+    fn rejects_a_truncated_uncompressed_fssm() {
+        let native = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        // Cut inside the header, then keep the header but lie about the payload.
+        assert!(native_programs(&part(&[(KIND_NATIVE_UNPACKED, &native[..FSSM_HEADER])])).is_err());
+        let mut lying = native.clone();
+        lying[8..16].copy_from_slice(&(native.len() as u64 - FSSM_HEADER as u64 + 1).to_le_bytes());
+        assert!(native_programs(&part(&[(KIND_NATIVE_UNPACKED, &lying)])).is_err());
+        // A record outside the payload.
+        let mut bad_record = native;
+        let at = FSSM_HEADER + slot(HwStage::Vs);
+        bad_record[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(native_programs(&part(&[(KIND_NATIVE_UNPACKED, &bad_record)])).is_err());
     }
 
     #[test]
