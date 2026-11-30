@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use victory_shader::emit::host::{self, Host};
 use victory_shader::emit::{self, validator::Validator};
 use victory_shader::structure::{self, Atom, LaneExit};
@@ -418,6 +418,10 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    compile_sources(paths, jobs, false)
+}
+
+pub(crate) fn compile_sources(paths: Vec<PathBuf>, jobs: Option<usize>, strict: bool) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -428,15 +432,27 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !may_hold_shaders(entry.path())
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => continue,
+            };
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            let len = match entry.metadata() {
+                Ok(meta) => meta.len(),
+                Err(e) if strict => return Err(e.into()),
+                Err(_) => 0,
+            };
+            if len > MAX_FILE {
                 continue;
+            }
+            let data = match std::fs::read(entry.path()) {
+                Ok(data) => data,
+                Err(e) if strict => return Err(e).with_context(|| entry.path().display().to_string()),
+                Err(_) => continue,
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);

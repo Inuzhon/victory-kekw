@@ -11,6 +11,8 @@ mod play;
 mod replay;
 mod run;
 mod shader;
+#[cfg(windows)]
+mod shader_usage;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -285,7 +287,7 @@ enum Command {
         /// Those made before too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only the pipelines requested or slow to build in earlier runs.
         #[arg(long)]
         used: bool,
         /// (What the processes it starts are given.)
@@ -300,6 +302,9 @@ enum Command {
     /// again. Stopped, it goes on where it was the next time.
     #[cfg(windows)]
     Preload {
+        /// Incrementally prepare title shaders and the recorded loading/slow pipelines.
+        #[arg(long)]
+        startup: bool,
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
         /// Threads and processes for each of its steps, to leave the rest of
@@ -314,6 +319,12 @@ enum Command {
     /// menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
+    /// Rank shaders requested in recorded play sessions.
+    #[cfg(windows)]
+    ShaderUsage {
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+    },
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
     /// (about 70 MB) to where `play` looks for them.
     #[cfg(windows)]
@@ -420,10 +431,12 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if let Command::Play(options) = &cli.command {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
-        let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
+        let inherited = std::env::var_os("VICTORY_PRELOAD");
         let done = play::prepare(options).and_then(|ready| {
-            if preload {
-                play::preload(&ready.exe);
+            let mode = std::env::var_os("VICTORY_PRELOAD").or(inherited);
+            if options.preload || mode.as_deref().is_none_or(|v| v != "0") {
+                let full = options.preload || mode.as_deref().is_some_and(|v| v == "1");
+                play::preload(&ready.exe, full);
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -487,13 +500,16 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
+        Command::Preload { paths, startup, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
                 .filter(|&n| n > 0);
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
+            }
+            if startup {
+                return warm::startup(default_paths(paths)?, jobs);
             }
             play::explain_preload();
             translate::precompile(paths, jobs)?;
@@ -502,6 +518,8 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
+        #[cfg(windows)]
+        Command::ShaderUsage { top } => shader_usage::show(top),
         #[cfg(windows)]
         Command::GetDlss => play::get_dlss(),
         #[cfg(windows)]

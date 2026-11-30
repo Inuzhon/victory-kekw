@@ -41,7 +41,7 @@ pub(crate) struct Pending {
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
-    used: AtomicBool,
+    usage: OnceLock<Option<Arc<super::usage::Record>>>,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
@@ -175,7 +175,7 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
-            used: AtomicBool::new(false),
+            usage: OnceLock::new(),
         }
     }
 
@@ -296,14 +296,18 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let usage = p.usage.get_or_init(|| {
+        if p.left_out.is_none() {
+            super::library::note_used(&p.key);
+        }
+        super::usage::register(&p.key, &p.shaders, p.left_out.is_some())
+    });
+    if let Some(record) = usage {
+        record.request();
+    }
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
-    }
-    // A still-pending pipeline was requested by the title too. Prewarm it
-    // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);

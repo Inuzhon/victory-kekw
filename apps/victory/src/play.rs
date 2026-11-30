@@ -131,6 +131,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
+    "VICTORY_PRELOAD_JOBS",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
@@ -209,13 +210,18 @@ pub(crate) fn explain_preload() {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, full: bool) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
+        let mut child = std::process::Command::new(program);
+        child.arg("preload");
+        if full {
+            child.arg(&folder);
+        } else {
+            child.arg("--startup").arg(exe);
+        }
+        child
             // Its own lines in this window; the start's log is the title's.
             .env_remove("VICTORY_LOG_FILE")
             .status()

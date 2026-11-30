@@ -771,6 +771,8 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+mod usage;
+#[cfg(windows)]
 pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
@@ -797,6 +799,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    usage::save();
     library::save(true);
 }
 

@@ -202,13 +202,20 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
+    let host = crate::host::host();
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The shader cache identity after the adapter has supplied its wave and heap limits.
+pub fn shader_fingerprint() -> String {
+    let _ = crate::host::host();
+    blake3::Hash::from_bytes(crate::shader_cache::translation()).to_hex().to_string()
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -226,8 +233,8 @@ pub fn use_library(shaders: PathBuf) {
 }
 
 /// Writes the library [`use_library`] filled.
-pub fn keep_library() {
-    super::library::save(true);
+pub fn keep_library() -> bool {
+    super::library::save(true)
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
