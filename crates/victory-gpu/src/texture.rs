@@ -545,7 +545,17 @@ pub(crate) fn let_go_idle() {
     if map.is_empty() {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
+    // Upload buffers count against non-local GPU memory even on a PC with
+    // plenty of free RAM. A low-VRAM profile can release them earlier once
+    // the texture is on the card and no recorded work holds the buffer.
+    static MAX_IDLE_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let max_idle_ms = *MAX_IDLE_MS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_STAGING_IDLE_MS")
+            .ok()
+            .and_then(|ms| ms.trim().parse::<u64>().ok())
+            .map_or(u64::MAX, |ms| ms.max(2000))
+    });
+    let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom()).min(max_idle_ms);
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.

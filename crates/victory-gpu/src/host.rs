@@ -10021,10 +10021,24 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
-                // What the queue's room test (`crate::resource::room`) weighs.
-                if let Some([budget, used, blocks, buffers, targets, line]) =
-                    crate::resource::room_terms(host().and_then(|h| h.video_memory()))
+                let video = host().and_then(|h| h.video_memory());
+                static MEMORY_LOG: OnceLock<bool> = OnceLock::new();
+                if *MEMORY_LOG.get_or_init(|| std::env::var_os("VICTORY_GPU_MEMORY_LOG").is_some_and(|v| v == "1"))
+                    && let Some([budget, local, _, shared]) = video
                 {
+                    let [empty_textures, empty_staging] = crate::pool::empty_pool_bytes();
+                    tracing::info!(
+                        local_mib = local >> 20,
+                        target_mib = budget >> 20,
+                        shared_mib = shared >> 20,
+                        texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
+                        empty_texture_pool_mib = empty_textures >> 20,
+                        empty_staging_pool_mib = empty_staging >> 20,
+                        "GPU memory"
+                    );
+                }
+                // What the queue's room test (`crate::resource::room`) weighs.
+                if let Some([budget, used, blocks, buffers, targets, line]) = crate::resource::room_terms(video) {
                     let weighed = used.saturating_sub(blocks) + buffers + targets;
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \

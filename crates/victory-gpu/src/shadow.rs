@@ -3240,6 +3240,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    static MAX_IDLE_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let max_idle_ms = *MAX_IDLE_MS.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS").ok()?.trim().parse::<u64>().ok().map(|ms| ms.max(2000))
+    });
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3247,7 +3251,9 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        // These windows can consume several GiB of GPU-visible system RAM
+        // even when Windows still reports plenty of ordinary RAM free.
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram()).min(max_idle_ms.unwrap_or(u64::MAX));
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -3261,6 +3267,9 @@ pub(crate) fn let_go_idle() {
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        if max_idle_ms.is_some() {
+            tracing::info!(windows = went, mib = bytes >> 20, "retiring idle GPU windows");
+        }
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });

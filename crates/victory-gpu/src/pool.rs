@@ -40,10 +40,15 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// `VICTORY_POOL_SPARES` limits the empty blocks retained by each pool.
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    static SPARE_LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let spare_limit = *SPARE_LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_POOL_SPARES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SPARE_KEPT)
+    });
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = spares(memory, crate::host::keep_freed() && !pressure).min(spare_limit);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -55,7 +60,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            limit.min(1)
         } else {
             limit
         };
@@ -268,7 +273,7 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.empty_blocks();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -345,6 +350,10 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().count()
     }
 
+    fn empty_blocks(&self) -> usize {
+        self.blocks.iter().flatten().filter(|block| block.free.whole(BLOCK)).count()
+    }
+
     /// What the blocks hold now, for [`stats`].
     fn census(&self) -> Census {
         let mut c = Census::default();
@@ -405,6 +414,13 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Bytes in wholly free blocks, which can be returned without moving live resources.
+pub(crate) fn empty_pool_bytes() -> [u64; 2] {
+    let textures = lock(&TEXTURES).empty_blocks() as u64;
+    let staging = lock(&STAGING).empty_blocks() as u64;
+    [textures * BLOCK, staging * BLOCK]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
