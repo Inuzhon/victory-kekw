@@ -3477,10 +3477,58 @@ impl<'a> Lower<'a> {
     /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
     /// descriptor holds more in the second dword, the stride from bit 16
     /// up; code that takes the address masks those away.)
+    ///
+    /// A descriptor the program picks from the view heap by an index it
+    /// computes (`ResourceHeap`) has no table slot to ask for: its address
+    /// words are the host's table of view addresses instead (`shader.rs`
+    /// `view_address_base`), two dwords per heap slot past the strides
+    /// table, read by the heap index the load's own operands give. The
+    /// shadow rays of the title (`shadowmask:CS_TraceShadowRays`) read a
+    /// picked view's address this way to walk its ray-tracing structure.
     fn view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::shader::USER_VIEW_ADDRESS;
+        use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_VIEW_ADDRESS, view_address_base};
         let a = self.scalar.get(&site).copied()?;
         let rp = *self.x.native.layout.get(a.param)?;
+        if rp.root == RootType::ResourceHeap {
+            // The address dwords are the slot's first two: the load must
+            // start at the slot, as a table entry's does.
+            if a.offset % 32 != 0 {
+                return None;
+            }
+            // Inside the table whatever the index (lanes that do not run
+            // compute one too): a root view has no bounds of its own.
+            let index = self.heap_index(site, 0, false).ok()?;
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+            let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.s.m.tag(index, Tag::Clamp);
+            let h = self.s.root_srv_handle(SLOT_STRIDES);
+            // Two dwords a slot, `view_address_base` dwords into the buffer.
+            let three = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::Shl, index, three);
+            let base = self.s.m.i32(view_address_base() * 4);
+            let byte = self.s.m.bin(c, Bin::Add, byte, base);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let word = |l: &mut Self, off: u32| {
+                let c = l.cur;
+                let k = l.s.m.i32(off);
+                let at = l.s.m.bin(c, Bin::Add, byte, k);
+                let r = l.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    l.s.t.res_ret,
+                    139,
+                    &[h, at, iu, mask, align],
+                );
+                let x = l.s.m.extract(c, r, 0);
+                l.as_int(x)
+            };
+            return Some((word(self, 0), word(self, 4)));
+        }
         if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
             return None;
         }

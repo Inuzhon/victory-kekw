@@ -2246,8 +2246,13 @@ impl HostHeap {
         });
         let strides = (!sampler)
             .then(|| {
-                let tables = if places.is_some() { 2 } else { 1 };
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4 * tables;
+                // The strides table, the places table when the heap is
+                // remapped, then TWO tables of view addresses: two dwords
+                // (low dword, bits from 32 up) per slot are one whole extra
+                // table (`victory_shader::emit::view_address_base`), and the
+                // highest slot's pair ends the buffer.
+                let tables = 3 + usize::from(places.is_some());
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4 * tables as u64;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -3397,6 +3402,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        self.write_address(index, None);
         self.keep(index, None);
         self.place_back(index);
     }
@@ -3658,6 +3664,7 @@ impl HostHeap {
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
         self.write_stride(index, stride.unwrap_or(0) | kind);
+        self.write_address(index, view.and_then(view_address));
         let was = if stride.is_some() {
             self.buffers.put(index);
             true
@@ -3681,6 +3688,35 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
+    }
+
+    /// Writes the title address of the view slot `index` shows (`None`: an
+    /// address of 0) into the host's view-address tables, two dwords per
+    /// slot past the strides and places tables of the strides buffer
+    /// (`victory_shader::emit::view_address_base`). A program that picks a
+    /// descriptor from the heap at an index it computes and takes its
+    /// address as data (the shadow rays that walk a ray-tracing structure)
+    /// reads it there.
+    #[inline]
+    fn write_address(&self, index: u32, address: Option<u64>) {
+        let Some((_, _, data)) = &self.strides else {
+            return;
+        };
+        if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        let n = usize::try_from(victory_shader::emit::SLOT_STRIDES_COUNT).unwrap_or(usize::MAX);
+        // SAFETY: inside the mapping, past the strides and places tables;
+        // shaders read it while we write. A slot's address changes as a
+        // whole, and each dword is aligned: a reader either saw the old
+        // pair, the new one, or the new low with the old high of the same
+        // rewrite, which the next read settles.
+        let (lo, hi) = address.map_or((0u32, 0u32), |a| (a as u32, (a >> 32) as u32));
+        let at = n * (1 + usize::from(self.places.is_some())) + index as usize * 2;
+        unsafe {
+            (*data as *mut u32).add(at).write_volatile(lo);
+            (*data as *mut u32).add(at + 1).write_volatile(hi);
         }
     }
 
@@ -3720,6 +3756,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        self.write_address(index, kept.is_some().then(|| view_address(view)).flatten());
         self.keep(index, kept.flatten());
     }
 
@@ -3770,6 +3807,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
+            self.write_address(index, view_address(&made.view));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3795,6 +3833,7 @@ impl HostHeap {
             null_view(self.at(index));
             self.put(index);
             self.write_stride(index, 0);
+            self.write_address(index, None);
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -7152,6 +7191,68 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn made_slots_write_their_views_addresses() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some((ref buffer, _, data)) = heap.strides else {
+            panic!("view heap should allocate the strides buffer");
+        };
+        // Two dwords a slot (`view_address_base` dwords into the buffer,
+        // then the slot's low dword and its bits from 32 up).
+        let n = victory_shader::emit::SLOT_STRIDES_COUNT as usize;
+        // The buffer must hold the strides table, the places table when the
+        // heap is remapped, and two tables of view addresses: the highest
+        // slot's pair ends it. (2026-11-29: one table short, every mirroring
+        // wrote a table's worth past the end — the card died in the game's
+        // menu, then the host faulted writing into reserved memory.)
+        let tables = 3 + usize::from(heap.places.is_some());
+        assert!(
+            unsafe { buffer.GetDesc().Width } as usize >= n * 4 * tables,
+            "the strides buffer must hold the strides, places and two address tables",
+        );
+        let read_address = |slot: u32| -> (u32, u32) {
+            // SAFETY: inside the mapping's view-address tables.
+            unsafe {
+                let at = data as *const u32;
+                (
+                    *at.add(n * (1 + usize::from(heap.places.is_some())) + slot as usize * 2),
+                    *at.add(n * (1 + usize::from(heap.places.is_some())) + slot as usize * 2 + 1),
+                )
+            }
+        };
+        // Two buffer views of memory at different addresses, as the shadow
+        // rays pick one structure or another by an index they compute.
+        let memory = vec![0u64; 1 << 12];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let placed = |at: u64| {
+            let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            // [format, dim=1 (buffer), mapping/pad, ..., num_elements @6, stride @7, flags @8]
+            desc[..10].copy_from_slice(&[0, 1, 5768, 0, 0, 0, 64, 4, 0, 0]);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let (first, second) = (addr, addr + 0x1000);
+        let s0 = heap.dynamic(1).unwrap();
+        let s1 = heap.dynamic(1).unwrap();
+        heap.make_at(s0, &placed(first));
+        heap.make_at(s1, &placed(second));
+        assert_eq!(read_address(s0), (first as u32, (first >> 32) as u32));
+        assert_eq!(read_address(s1), (second as u32, (second >> 32) as u32));
+        // A slot made null reads an address of 0.
+        heap.make_null(s1);
+        assert_eq!(read_address(s1), (0, 0));
+        assert_eq!(read_address(s0), (first as u32, (first >> 32) as u32));
+        // The highest slot writes the buffer's last dwords.
+        let last = victory_shader::emit::SLOT_STRIDES_COUNT - 1;
+        heap.write_address(last, Some(addr));
+        assert_eq!(read_address(last), (addr as u32, (addr >> 32) as u32));
+        heap.write_address(last, None);
+        assert_eq!(read_address(last), (0, 0));
     }
 
     #[test]

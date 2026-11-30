@@ -40,6 +40,20 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// Where the host's table of the views' title addresses starts in the
+/// [`SLOT_STRIDES`] buffer, in dwords from its start: two dwords per view
+/// heap slot (the low 32 bits, then the bits from 32 up) past the strides
+/// table and, when the heap is remapped ([`view_remap`]), the places table.
+/// The host fills them when it makes a slot's view (`HostHeap::make_at` and
+/// the like); a slot without one reads an address of 0. The console's buffer
+/// descriptor holds that address in dwords 0-1 (the bits from 32 up in
+/// dword 1's low half, stride and swizzle above), and a program that takes a
+/// descriptor's address as data reads it there (the emitter's
+/// `view_address`).
+pub fn view_address_base() -> u32 {
+    SLOT_STRIDES_COUNT * (1 + u32::from(view_remap()))
+}
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
