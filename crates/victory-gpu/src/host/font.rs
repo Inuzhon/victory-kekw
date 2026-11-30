@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
+#[allow(unreachable_patterns, clippy::match_overlapping_arm)]
 pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
@@ -45,6 +46,7 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
         b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
         b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        b'%' => [0b11000, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b00011],
         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
         // For the settings menu (menu.rs).
         b'>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],

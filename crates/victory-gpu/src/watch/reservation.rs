@@ -3,8 +3,8 @@
 //! still go into the journal because the kernel reset them too.
 
 use super::{
-    AHEAD_GAP, AHEAD_MAX, Asking, PAGE, PROTECTED, journal_mut, kernel_written, next_asking,
-    note_hot, published,
+    AHEAD_GAP, AHEAD_MAX, Asking, KEPT, PAGE, PROTECTED, journal_mut, kernel_written,
+    next_asking, note_hot, published,
 };
 
 pub(super) fn enabled() -> bool {
@@ -131,8 +131,8 @@ pub(super) fn ask(ranges: &[(usize, usize)]) {
     }
     j.ahead_asked = now;
     j.ahead = batch.coverage;
-    j.ordered_ahead = true;
-    j.kept = !ranges.is_empty();
+    j.kept = !j.ahead.is_empty();
+    KEPT.store(j.kept, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(test)]

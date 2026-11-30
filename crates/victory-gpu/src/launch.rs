@@ -102,14 +102,19 @@ pub(crate) fn record(list: &HostList, roots: [u32; 3], what: Launch) -> bool {
     let budget = list.budget();
     let (direct, record, budget) = match what {
         Launch::Record(address) => {
-            let Some(budget) = budget else {
+            let Some((buffer, offset)) = budget else {
                 return false;
             };
-            (RECORD_FLAG | (address as u32 & 15), address & !15, budget)
+            // SAFETY: a live buffer the list keeps.
+            let at = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+            (RECORD_FLAG | (address as u32 & 15), address & !15, at)
         }
         // The stage reads neither the record nor the budget; live
         // addresses all the same where the list has them.
-        Launch::Direct(x) => (x.min(65_535), budget.unwrap_or(0), budget.unwrap_or(0)),
+        Launch::Direct(x) => {
+            let at = budget.map_or(0, |(buffer, offset)| unsafe { buffer.GetGPUVirtualAddress() } + offset);
+            (x.min(65_535), 0, at)
+        }
     };
     // SAFETY: an open list with the mesh pipeline and its root signature
     // set; the record and the budget are live buffers the list keeps.

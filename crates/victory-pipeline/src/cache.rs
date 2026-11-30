@@ -3,7 +3,8 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -37,6 +38,51 @@ impl CacheKey {
     }
 }
 
+// Only in-flight keys occupy the registry. A hit never takes this lock.
+type Gate = Mutex<()>;
+type Gates = HashMap<PathBuf, Weak<Gate>>;
+
+fn gates() -> &'static Mutex<Gates> {
+    static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+    GATES.get_or_init(Mutex::default)
+}
+
+/// A lease keeps the per-output gate alive while the caller is working or
+/// waiting. The registry lock is never held during conversion or file I/O.
+struct Flight {
+    path: PathBuf,
+    gate: Option<Arc<Gate>>,
+}
+
+impl Flight {
+    fn acquire(path: &Path) -> Self {
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        let gate = entries.get(path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Mutex::new(()));
+            entries.insert(path.to_owned(), Arc::downgrade(&gate));
+            gate
+        });
+        Self { path: path.to_owned(), gate: Some(gate) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.as_ref().expect("live lease").lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        // Drop the strong reference while the registry is locked. Otherwise
+        // two simultaneous final drops could both observe another owner and
+        // leave a dead entry behind.
+        let mut entries = gates().lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.gate.take());
+        if entries.get(&self.path).is_some_and(|gate| gate.strong_count() == 0) {
+            entries.remove(&self.path);
+        }
+    }
+}
+
 /// Content-addressed store under the user's cache directory.
 ///
 /// Cheap to clone (reference-counted inside). Within one process,
@@ -47,16 +93,7 @@ impl CacheKey {
 /// side treats a file already on disk as success rather than an error.
 #[derive(Debug, Clone)]
 pub struct Cache {
-    inner: Arc<Inner>,
-}
-
-#[derive(Debug)]
-struct Inner {
     root: PathBuf,
-    // Per-key work slot. Threads converting the same key take the same
-    // `Mutex` in turn: the first does the conversion, later arrivals see
-    // the published file on their second check and skip `convert`.
-    inflight: Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>,
 }
 
 impl Cache {
@@ -65,17 +102,21 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache {
-            inner: Arc::new(Inner {
-                root,
-                inflight: Mutex::new(HashMap::new()),
-            }),
-        })
+        let _ = File::create_new(root.join(TOUCHED_SINCE));
+        Ok(Cache { root })
+    }
+
+    /// Marks an entry read without [`Cache::get_or_convert`] used, for
+    /// [`Cache::prune`].
+    pub fn mark_used(path: &Path) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            touch(path, &meta);
+        }
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
         let hex = key.to_hex();
-        self.inner.root.join(&hex[..2]).join(&hex[2..])
+        self.root.join(&hex[..2]).join(&hex[2..])
     }
 
     /// Path of a cached entry, if one is on disk. No conversion is run.
@@ -83,15 +124,13 @@ impl Cache {
         let path = self.path_for(key);
         path.is_file().then_some(path)
     }
-
     /// Returns the cached output for `input`, converting it first if needed.
     ///
     /// Concurrent callers of this `Cache` with the same key share the
     /// work: only one `Converter::convert` runs, and the rest wait and
     /// read the published path.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
-        let key = CacheKey::new(converter, input);
-        self.get_or_convert_inner(converter, key, || converter.convert(input))
+        self.get_or_convert_chunks(converter, &[input])
     }
 
     /// As [`get_or_convert`], but hashes a sequence of chunks in order
@@ -109,119 +148,137 @@ impl Cache {
         chunks: &[&[u8]],
     ) -> Result<PathBuf> {
         let key = CacheKey::from_chunks(converter, chunks);
-        self.get_or_convert_inner(converter, key, || {
-            let total: usize = chunks.iter().map(|c| c.len()).sum();
-            let mut input = Vec::with_capacity(total);
-            for c in chunks {
-                input.extend_from_slice(c);
-            }
-            converter.convert(&input)
-        })
-    }
-
-    fn get_or_convert_inner(
-        &self,
-        converter: &dyn Converter,
-        key: CacheKey,
-        convert: impl FnOnce() -> anyhow::Result<Vec<u8>>,
-    ) -> Result<PathBuf> {
         let path = self.path_for(&key);
-        if path.is_file() {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
-            return Ok(path);
-        }
-
-        // Single-flight: one worker per key inside this process.
-        let slot = self.slot_for(key);
-        let _work = lock(&slot);
-
-        // Another thread may have published while we waited.
-        if path.is_file() {
-            drop(_work);
-            self.release_slot(&key, slot);
-            tracing::trace!(
-                converter = converter.id(),
-                key = %key.to_hex(),
-                "cache hit after wait",
-            );
-            return Ok(path);
-        }
-
-        let result = (|| -> Result<PathBuf> {
-            let output = convert().with_context(|| {
-                format!("converter {} v{}", converter.id(), converter.version())
-            })?;
-            let dir = path.parent().expect("hashed path has a parent");
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
-            publish(&output, dir, &path)?;
-            tracing::trace!(
-                converter = converter.id(),
-                key = %key.to_hex(),
-                bytes = output.len(),
-                "cache miss: converted and published",
-            );
-            Ok(path.clone())
-        })();
-
-        drop(_work);
-        self.release_slot(&key, slot);
-        result
-    }
-
-    fn slot_for(&self, key: CacheKey) -> Arc<Mutex<()>> {
-        let mut guard = lock(&self.inner.inflight);
-        guard
-            .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
-    fn release_slot(&self, key: &CacheKey, slot: Arc<Mutex<()>>) {
-        let mut guard = lock(&self.inner.inflight);
-        // Drop the caller's clone first, then only remove the entry when
-        // the map's Arc is the sole remaining one (no other waiter is
-        // about to take this slot).
-        drop(slot);
-        if let Some(slot) = guard.get(key)
-            && Arc::strong_count(slot) == 1
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
         {
-            guard.remove(key);
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            touch(&path, &meta);
+            return Ok(path);
         }
+        // Hash-identical misses in the same cache share one conversion.
+        // Canonicalize the existing root so independent Cache instances and
+        // root aliases converge, without changing the returned path.
+        let gate_path = std::fs::canonicalize(&self.root)?
+            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        // A preceding converter may have published while we were waiting.
+        if path.is_file() {
+            return Ok(path);
+        }
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        let mut input = Vec::with_capacity(total);
+        for c in chunks {
+            input.extend_from_slice(c);
+        }
+        Self::publish(&path, converter, &input)?;
+        Ok(path)
     }
-}
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+    /// Convert and atomically publish without looking for an existing entry.
+    pub fn convert_and_store(&self, key: &CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<()> {
+        Self::publish(&self.path_for(key), converter, input)
+    }
 
-/// Writes `output` into `dir` under a temporary name and renames it over
-/// `path`. If the rename fails but `path` is already a file (a sibling
-/// process won the race with byte-identical content), it counts as success.
-fn publish(output: &[u8], dir: &Path, path: &Path) -> Result<()> {
-    let (tmp, mut file) =
-        tempfile_in(dir).with_context(|| format!("staging in {}", dir.display()))?;
-    let written = file.write_all(output);
-    drop(file);
-    let renamed = written.and_then(|()| std::fs::rename(&tmp, path));
-    match renamed {
-        Ok(()) => Ok(()),
-        Err(e) => {
+    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let dir = path.parent().expect("hashed path has a parent");
+        std::fs::create_dir_all(dir)?;
+        // Write-then-rename so readers never see partial output.
+        let (tmp, mut file) = tempfile_in(dir)?;
+        let written = file.write_all(&output);
+        drop(file);
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
-            if path.is_file() {
-                // Another worker (another process, typically) published
-                // the same content first. The key is content-addressed,
-                // so by definition the bytes match.
-                tracing::trace!(
-                    path = %path.display(),
-                    "publish lost race; accepting peer's entry",
-                );
-                Ok(())
-            } else {
-                Err(e).with_context(|| format!("publishing {}", path.display()))
+            return Err(error.into());
+        }
+        publish_staging(&tmp, path, |staging, destination| {
+            std::fs::rename(staging, destination)
+        })?;
+        Ok(())
+    }
+    /// Removes the entries not used for `max_age`, and returns how many
+    /// were kept and removed. Hits mark an entry used ([`touch`]) only since
+    /// [`TOUCHED_SINCE`] was made, so nothing goes before that is `max_age`
+    /// old. An entry whose age is not known, a staging file, and one that
+    /// cannot be removed are kept.
+    pub fn prune(&self, max_age: Duration) -> (u64, u64) {
+        let (mut kept, mut pruned) = (0, 0);
+        let since = self.root.join(TOUCHED_SINCE);
+        let age = |path: &Path| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+        };
+        if age(&since).is_none() {
+            let _ = File::create_new(&since);
+        }
+        let ready = age(&since).is_some_and(|a| a >= max_age);
+        for dir in std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
+                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                if old && std::fs::remove_file(entry.path()).is_ok() {
+                    pruned += 1;
+                } else {
+                    kept += 1;
+                }
             }
         }
+        tracing::info!(cache = "<path>", kept, pruned, "cache pruned");
+        (kept, pruned)
     }
+}
+
+/// Made in a cache's folder when a build that marks hits ([`touch`]) first
+/// opens it.
+const TOUCHED_SINCE: &str = "touched-since";
+
+/// Marks a hit entry used, for [`Cache::prune`]. Once a day at most.
+fn touch(path: &Path, meta: &std::fs::Metadata) {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    if meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|a| a > DAY)
+        && let Ok(file) = File::options().write(true).open(path)
+    {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn publish_staging(
+    staging: &Path,
+    destination: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = rename(staging, destination) {
+        let _ = std::fs::remove_file(staging);
+        // Another publisher may have won the rename race (notably on Windows).
+        // Return its file to the existing decode validation, but do not hide
+        // the rename error when no regular file was published.
+        if destination.is_file() {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
@@ -355,6 +412,89 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_identical_misses_share_one_conversion() {
+        struct SlowUpper(AtomicUsize);
+        impl Converter for SlowUpper {
+            fn id(&self) -> &'static str { "test.slow-upper" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                Ok(input.to_ascii_uppercase())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let converter = SlowUpper(AtomicUsize::new(0));
+        let input = vec![b'a'; 1 << 20];
+        const WORKERS: usize = 32;
+        let start = std::sync::Barrier::new(WORKERS);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..WORKERS).map(|_| {
+                let cache = Cache::open(&root).unwrap();
+                let (start, converter, input) = (&start, &converter, &input);
+                scope.spawn(move || {
+                    start.wait();
+                    cache.get_or_convert(converter, input).unwrap()
+                })
+            }).collect();
+            let expected = cache.path_for(&CacheKey::new(&converter, &input));
+            for worker in workers {
+                assert_eq!(worker.join().unwrap(), expected);
+            }
+            assert_eq!(std::fs::read(&expected).unwrap(), vec![b'A'; input.len()]);
+            let gate_path = std::fs::canonicalize(&root).unwrap().join(expected.strip_prefix(&root).unwrap());
+            assert!(!gates().lock().unwrap().contains_key(&gate_path));
+        });
+        assert_eq!(converter.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn independent_keys_do_not_share_a_gate_and_registry_drains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        let first = Flight::acquire(&a);
+        let same = Flight::acquire(&a);
+        let other = Flight::acquire(&b);
+        assert!(Arc::ptr_eq(first.gate.as_ref().unwrap(), same.gate.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(first.gate.as_ref().unwrap(), other.gate.as_ref().unwrap()));
+        let held = first.lock();
+        assert!(other.gate.as_ref().unwrap().try_lock().is_ok());
+        assert!(same.gate.as_ref().unwrap().try_lock().is_err());
+        drop(held);
+        drop(first);
+        drop(same);
+        drop(other);
+        let entries = gates().lock().unwrap();
+        assert!(!entries.contains_key(&a));
+        assert!(!entries.contains_key(&b));
+    }
+
+    #[test]
+    fn failed_conversion_releases_gate_for_retry() {
+        struct Retry(AtomicUsize);
+        impl Converter for Retry {
+            fn id(&self) -> &'static str { "test.retry" }
+            fn version(&self) -> u32 { 1 }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                    anyhow::bail!("first conversion failed");
+                }
+                Ok(input.to_vec())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let converter = Retry(AtomicUsize::new(0));
+        assert!(cache.get_or_convert(&converter, b"retry").is_err());
+        let path = cache.get_or_convert(&converter, b"retry").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"retry");
+        assert_eq!(converter.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn failed_publication_removes_the_staging_file() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Cache::open(tmp.path().join("cache")).unwrap();
@@ -371,6 +511,106 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_entry_published_concurrently_while_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct RacingUpper {
+            cache: Cache,
+            held: std::sync::Mutex<Option<std::fs::File>>,
+        }
+
+        impl Converter for RacingUpper {
+            fn id(&self) -> &'static str {
+                "test.upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                let output = input.to_ascii_uppercase();
+                let key = CacheKey::new(self, input);
+                let path = self.cache.path_for(&key);
+                let dir = path.parent().unwrap();
+                std::fs::create_dir_all(dir)?;
+                std::fs::write(&path, &output)?;
+                // FILE_SHARE_READ permits readers but prevents replacement while held.
+                *self.held.lock().unwrap() = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(1)
+                        .open(&path)?,
+                );
+                let (probe, mut probe_file) = tempfile_in(dir)?;
+                probe_file.write_all(&output)?;
+                drop(probe_file);
+                assert!(
+                    std::fs::rename(&probe, &path).is_err(),
+                    "the open reader must prevent replacing the published entry"
+                );
+                std::fs::remove_file(probe)?;
+                Ok(output)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = RacingUpper {
+            cache: cache.clone(),
+            held: std::sync::Mutex::new(None),
+        };
+        let path = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABC");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rename_race_returns_the_other_publishers_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local output").unwrap();
+
+        publish_staging(&staging, &destination, |_, _| {
+            std::fs::write(&destination, b"other publisher output").unwrap();
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "destination was published first",
+            ))
+        })
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"other publisher output"
+        );
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn failed_rename_without_a_destination_returns_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let destination = dir.path().join("destination");
+        std::fs::write(&staging, b"local output").unwrap();
+
+        let error = publish_staging(&staging, &destination, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "rename failed",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!destination.exists());
+        assert!(!staging.exists());
     }
 
     #[test]
@@ -419,49 +659,6 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(slow.runs.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn inflight_map_cleans_up_after_use() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = Cache::open(tmp.path().join("cache")).unwrap();
-        let conv = Upper {
-            version: 1,
-            runs: AtomicUsize::new(0),
-        };
-        cache.get_or_convert(&conv, b"abc").unwrap();
-        assert!(lock(&cache.inner.inflight).is_empty());
-        // Error path too (a directory at the target makes publish fail).
-        let path = cache.path_for(&CacheKey::new(&conv, b"xyz"));
-        std::fs::create_dir_all(&path).unwrap();
-        assert!(cache.get_or_convert(&conv, b"xyz").is_err());
-        assert!(lock(&cache.inner.inflight).is_empty());
-    }
-
-    #[test]
-    fn publish_accepts_a_prewritten_entry_when_rename_fails() {
-        // Make the rename fail (destination is a non-empty directory) and
-        // then satisfy the race-recovery path by dropping a plain file at
-        // the same path. The first call returns an error; the second,
-        // after cleanup + peer-publish, succeeds.
-        let dir = tempfile::tempdir().unwrap();
-        let blocked = dir.path().join("blocked");
-        std::fs::create_dir_all(&blocked).unwrap();
-        std::fs::write(blocked.join("x"), b"x").unwrap();
-        let err = publish(b"ABC", dir.path(), &blocked).unwrap_err();
-        assert!(format!("{err:#}").contains("publishing"));
-
-        // Peer publishes the same bytes first; our rename still fails
-        // (destination is still a dir) but path.is_file() stays false,
-        // so we expect an error. Replace the dir with a plain file to
-        // exercise the recovery branch.
-        std::fs::remove_dir_all(&blocked).unwrap();
-        std::fs::write(&blocked, b"ABC").unwrap();
-        // Hold a read handle open so a Windows rename-over would hit a
-        // sharing violation; on Linux the rename simply succeeds.
-        let _held = std::fs::OpenOptions::new().read(true).open(&blocked).unwrap();
-        publish(b"ABC", dir.path(), &blocked).unwrap();
-        assert_eq!(std::fs::read(&blocked).unwrap(), b"ABC");
     }
 
     #[test]
@@ -521,6 +718,65 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn prune_removes_old_entries_only_once_hits_are_marked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let entry = cache.get_or_convert(&conv, b"old").unwrap();
+        let staging = entry.with_file_name(".tmp-1-0");
+        std::fs::write(&staging, b"").unwrap();
+        let hour = Duration::from_secs(3600);
+        let past = SystemTime::now() - 2 * hour;
+        for path in [&entry, &staging] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        assert_eq!(cache.prune(hour), (2, 0), "hits not marked for an hour yet");
+        let since = tmp.path().join(TOUCHED_SINCE);
+        File::options()
+            .write(true)
+            .open(&since)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        assert_eq!(cache.prune(hour), (1, 1));
+        assert!(!entry.exists() && staging.exists());
+    }
+
+    #[test]
+    fn a_hit_marks_an_old_entry_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path()).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let entry = cache.get_or_convert(&conv, b"used").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        File::options()
+            .write(true)
+            .open(&entry)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        cache.get_or_convert(&conv, b"used").unwrap();
+        let age = std::fs::metadata(&entry)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(age < Duration::from_secs(3600));
     }
 
     #[test]
