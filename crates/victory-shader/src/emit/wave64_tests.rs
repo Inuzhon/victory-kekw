@@ -589,6 +589,224 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     eprintln!("ran on the hardware device ({name}): the OR of both halves in every case");
 }
 
+/// 1000 added to the thread number: the values of lanes 0..31 and 32..63 differ, so a value
+/// says which half of the console wave it came from.
+const BASE: u32 = 1000;
+
+/// 64 threads of one console wave. Every lane sets `v7 = 1000 + t`, `v1 = 4t` (its UAV
+/// dword) and `v3 = 4(t ^ 63)` (its partner in the other half); then `before`; then EXEC
+/// keeps the lanes `t >= s0` (`keep_above`) or `t < s0`, and `body` runs under that mask. A
+/// body stores through `v1`. `lds` reserves 512 bytes of shared memory.
+fn masked_program(keep_above: bool, before: &[u32], body: &[u32], lds: bool) -> NativeProgram {
+    let mut words = vec![
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0 (this console lane's low half)
+        0xD766_0007,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7 (the whole 64-lane index)
+        0x4A0E_0EFF,
+        BASE,        // v_add_nc_u32 v7, 0x3e8, v7
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+    ];
+    words.extend_from_slice(before);
+    words.push(
+        // v_cmpx_le_u32 exec, s0, v0 (t >= s0), or v_cmpx_gt_u32 exec, s0, v0 (t < s0)
+        if keep_above { 0x7DA6_0000 } else { 0x7DA8_0000 },
+    );
+    words.extend_from_slice(body);
+    let mut native = native(&words);
+    if lds {
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+        }
+    }
+    native
+}
+
+/// `buffer_store_dword vN, v1, s[8:11], 0 offen`: lane `t`'s dword.
+const STORE_V0: [u32; 2] = [0xE070_1000, 0x8002_0001];
+const STORE_V4: [u32; 2] = [0xE070_1000, 0x8002_0401];
+
+/// 64 threads of one console wave, `v7 = 1000 + t`, `v1 = 4t`. EXEC keeps the lanes
+/// `t >= s0` (the root constant); a per-lane `s_cbranch_scc0` (SCC of a mask operation,
+/// `s1 > t` and not in EXEC) holds a first-lane read. The strict forms stop there where not
+/// every lane runs; only the branch taken wave-wide opens it to both host waves.
+fn branchy_program() -> NativeProgram {
+    let words = [
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+        0xD766_0007,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7
+        0x4A0E_0EFF,
+        BASE,        // v_add_nc_u32 v7, 0x3e8, v7
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0 (a per-lane mask to seed SCC)
+        0xBEDA_046A, // s_mov_b64 s[90:91], vcc
+        0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0 (t >= s0)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0006, // s_cbranch_execz to the EXEC restore (a skip without_skips takes out)
+        0x8ADA_7E5A, // s_andn2_b64 s[90:91], s[90:91], exec (SCC: some lane's bit)
+        0xBF84_0004, // s_cbranch_scc0 past the body
+        0x7E0E_0507, // v_readfirstlane_b32 s7, v7
+        0x7E00_0207, // v_mov_b32 v0, s7
+        STORE_V0[0], STORE_V0[1],
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    native(&words)
+}
+
+/// The chooser in `emit_once` (not `lowered` directly) on the per-lane first-lane program:
+/// only the branches taken wave-wide open it to both host waves. Unset, the program's own
+/// forms choose that path; an explicit `VICTORY_WAVE_WIDE=0` keeps it out, `1` forces it.
+/// `VICTORY_WAVE_LOCAL=0` keeps the exact local forms out so the choice seen is the new one.
+#[test]
+fn the_chooser_takes_the_wave_wide_branches_by_default_but_not_when_off() {
+    let native = branchy_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let c = crate::dxbc::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let choose = |wide: Option<&str>| {
+        // SAFETY: the GPU tests hold ONE_AT_A_TIME while they read these switches.
+        unsafe {
+            std::env::set_var("VICTORY_WAVE_LOCAL", "0");
+            match wide {
+                Some(v) => std::env::set_var("VICTORY_WAVE_WIDE", v),
+                None => std::env::remove_var("VICTORY_WAVE_WIDE"),
+            }
+        }
+        let r = super::emit_once(&c, &native, &p, &st, &io, &res);
+        unsafe {
+            std::env::remove_var("VICTORY_WAVE_WIDE");
+            std::env::remove_var("VICTORY_WAVE_LOCAL");
+        }
+        r
+    };
+    let by_default = choose(None).expect("the program's own choice");
+    assert!(choose(Some("0")).is_err(), "an explicit 0 keeps the wave-wide branches out");
+    let forced = choose(Some("1")).expect("forced wave-wide branches");
+    assert_eq!(by_default.dxil, forced.dxil, "default and 1 take the same path");
+    lower::TEST_HOST_WAVE.set(was);
+    drop(_one);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = by_default.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 1, 32, 33, 40, 63, 64] {
+        let Some(out) = dispatched_words(&by_default, &[s0, 64], 64) else {
+            return;
+        };
+        for t in 0..64u32 {
+            let want = if s0 < 64 && t >= s0 && s0 > 0 { BASE + s0 } else { 0 };
+            assert_eq!(out[t as usize], want, "s0 = {s0}, lane {t}");
+        }
+    }
+    eprintln!("ran on the hardware device: the chooser's wave-wide path, and its switches");
+}
+
+/// The console's first lane in EXEC may be in the upper half. With lanes 40..63 in and 0..39
+/// out, `v_readfirstlane_b32` reads lane 40's value, which only the other host wave holds.
+/// Both host waves run the exchange's barriers (EXEC only guards the store), so the value
+/// crosses halves and every kept lane stores it.
+#[test]
+fn a_first_lane_read_with_the_lower_half_outside_reads_the_upper_half() {
+    let body = [
+        0x7E0E_0507, // v_readfirstlane_b32 s7, v7
+        0x7E00_0207, // v_mov_b32 v0, s7
+        STORE_V0[0],
+        STORE_V0[1],
+    ];
+    // (the v_mbcnt value above forms the two host waves' exchange, as the water programs' lane reads do)
+    let native = masked_program(true, &[], &body, false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 1, 32, 33, 40, 63, 64] {
+        let Some(out) = dispatched_words(&shader, &[s0], 64) else {
+            return;
+        };
+        for t in 0..64u32 {
+            let want = if s0 < 64 && t >= s0 { BASE + s0 } else { 0 };
+            assert_eq!(out[t as usize], want, "s0 = {s0}, lane {t}");
+        }
+    }
+    eprintln!("ran on the hardware device: the first lane from whichever half holds it");
+}
+
+/// `v_readlane_b32` of lane 63 while only lanes below s0 are in EXEC: the value was made
+/// before the mask, and the lane that holds it is in the other host wave. The halves
+/// exchange it through LDS; the inactive lane's value is still written.
+#[test]
+fn a_lane_read_of_the_other_half_where_only_the_lower_half_runs() {
+    let body = [
+        0xD760_0007,
+        0x0001_7F07, // v_readlane_b32 s7, v7, 63
+        0x7E00_0207, // v_mov_b32 v0, s7
+        STORE_V0[0],
+        STORE_V0[1],
+    ];
+    let native = masked_program(false, &[], &body, false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 1, 10, 32, 40, 64] {
+        let Some(out) = dispatched_words(&shader, &[s0], 64) else {
+            return;
+        };
+        for t in 0..64u32 {
+            let want = if t < s0 { BASE + 63 } else { 0 };
+            assert_eq!(out[t as usize], want, "s0 = {s0}, lane {t}");
+        }
+    }
+    eprintln!("ran on the hardware device: lane 63's value read while only the lower half runs");
+}
+
+/// Every lane writes its value to LDS before the mask; then only the lanes below s0 read
+/// their partner's (t ^ 63), which for the lower half is the other host wave's. Both host
+/// waves run the read's group barrier and get the other half's values.
+#[test]
+fn lds_between_the_halves_where_not_every_lane_runs() {
+    let before = [
+        0xD834_0000,
+        0x0000_0701, // ds_write_b32 v1, v7 (every lane, before the mask)
+    ];
+    let body = [
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3 (the partner's)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        STORE_V4[0],
+        STORE_V4[1],
+    ];
+    let native = masked_program(false, &before, &body, true);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let (wave, shader) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, Some(32), "the halves meet at the read's barrier");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    for s0 in [0u32, 1, 10, 32, 40, 64] {
+        let Some(out) = dispatched_words(&shader, &[s0], 64) else {
+            return;
+        };
+        for t in 0..64u32 {
+            let want = if t < s0 { BASE + (t ^ 63) } else { 0 };
+            assert_eq!(out[t as usize], want, "s0 = {s0}, lane {t}");
+        }
+    }
+    eprintln!("ran on the hardware device: each half's values through LDS under a partial mask");
+}
+
 /// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
 /// of the UAV; None (and a line) without a device that takes it.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
@@ -778,6 +996,197 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
             assert_eq!(word, u32::from(i < active) + u32::from(i + 64 < active), "count {count}, word {i}");
         }
     }
+}
+
+/// The trail-attachment idiom (`vfx_proj_decal_trail:CS_UpdateProjDecalTrailAttachment_8780f578`,
+/// at 0x430-0x49c, and `_Nodes`, at 0x42c-0x484): inside a per-lane branch, the ballot of a
+/// per-lane condition (`v_cndmask_b32` by `vcc`, then `v_cmp_eq_u32 s[24:25], -1, v11`) is
+/// prefixed by `v_mbcnt_lo/hi` of the mask, counted by `s_bcnt1_i32_b64`, and the wave's first
+/// lane (`s_ff1_i32_b64` of EXEC, `v_cmpx_eq_i32`) adds that count to the program's own
+/// shared-memory counter (`ds_add_rtn_u32`). Every lane then takes `v_readfirstlane_b32` of the
+/// atomic's old value plus its prefix. The branch's region also holds a plain shared-memory
+/// write and read of the neighbouring lane, so the host waves cannot meet around it alone —
+/// the program keeps 64-lane waves — and `wave_local` refuses the count as data (the
+/// reservation is no buffer atomic). Both are what the chooser's wave-wide branches are for.
+///
+/// `s0` keeps the lanes `t >= s0` in the branch, `s1` the lanes `t < s1` in the condition.
+/// Lane `t` stores at dword `t` the slot `base + rank(t)` (`base` is whatever the shared
+/// counter held; the console's order is checked against the first condition lane's slot), at
+/// dword `64 + t` the neighbouring lane's (`t ^ 1`) value read back through shared memory,
+/// and at dword `128 + t` the counter's old value the join reads (`s26`, which the branch's
+/// region writes: as in the original programs, the code after the region sees the region's
+/// scalars, so its skip stays a branch). Even `s0` keeps every branch lane's neighbour in the
+/// branch with it.
+fn shared_counter_program() -> NativeProgram {
+    let words = [
+        0xD765_0007,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v7, -1, 0
+        0xD766_0007,
+        0x0002_0EC1, // v_mbcnt_hi_u32_b32 v7, -1, v7 (this console lane)
+        0x4A0E_0EFF,
+        BASE,        // v_add_nc_u32 v7, 1000, v7
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0 (this lane's dword)
+        0x3A06_0081, // v_xor_b32 v3, 1, v0 (the neighbour)
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3
+        0x7D86_0000, // v_cmp_le_u32 vcc, s0, v0 (t >= s0)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0025, // s_cbranch_execz to the restore of EXEC (37 words of body)
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0 (t < s1)
+        0xD501_000B,
+        0x01A9_8280, // v_cndmask_b32 v11, 0, -1, vcc
+        0xD4C2_0018,
+        0x0002_16C1, // v_cmp_eq_u32 s[24:25], -1, v11 (the condition's ballot)
+        0xBE9A_047E, // s_mov_b64 s[26:27], exec
+        0xD765_000A,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v10, -1, 0
+        0xD766_000D,
+        0x0002_14C1, // v_mbcnt_hi_u32_b32 v13, -1, v10 (this console lane)
+        0xD765_000C,
+        0x0001_0018, // v_mbcnt_lo_u32_b32 v12, s24, 0
+        0xD766_000A,
+        0x0002_1819, // v_mbcnt_hi_u32_b32 v10, s25, v12 (the prefix of the ballot)
+        0xBE9E_147E, // s_ff1_i32_b64 s30, exec (the wave's first lane)
+        0x7D24_1A1E, // v_cmpx_eq_i32 exec, s30, v13 (that lane only)
+        0xBE98_1018, // s_bcnt1_i32_b64 s24, s[24:25] (the condition's count)
+        0x7E18_0280, // v_mov_b32 v12, 0
+        0x7E1A_0218, // v_mov_b32 v13, s24
+        0xD880_0000,
+        0x0C00_0D0C, // ds_add_rtn_u32 v12, v12, v13 (the reservation on the shared counter)
+        0xBEFE_041A, // s_mov_b64 exec, s[26:27]
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E34_050C, // v_readfirstlane_b32 s26, v12 (the counter's old value)
+        0xD834_0004,
+        0x0000_0701, // ds_write_b32 v1, v7 offset:4 (this lane's value, dword t + 1)
+        0xD8D8_0004,
+        0x0500_0003, // ds_read_b32 v5, v3 offset:4 (the neighbour's, dword t ^ 1 + 1)
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A10_02FF,
+        0x0000_0100, // v_add_nc_u32 v8, 256, v1 (dword 64 + t)
+        0xE070_1000,
+        0x8002_0508, // buffer_store_dword v5, v8, s[8:11], 0 offen
+        0x7DA4_16C1, // v_cmpx_eq_u32 exec, -1, v11 (the condition's lanes)
+        0x4A14_141A, // v_add_nc_u32 v10, s26, v10 (the slot: base + prefix)
+        0xE070_1000,
+        0x8002_0A01, // buffer_store_dword v10, v1, s[8:11], 0 offen
+        0xBEFE_040C, // the join: s_mov_b64 exec, s[12:13]
+        0x4A0C_02FF,
+        0x0000_0200, // v_add_nc_u32 v6, 512, v1 (dword 128 + t)
+        0x7E12_021A, // v_mov_b32 v9, s26 (the counter's old value the region made)
+        0xE070_1000,
+        0x8002_0906, // buffer_store_dword v9, v6, s[8:11], 0 offen
+    ];
+    let mut native = native(&words);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of shared memory
+    }
+    native
+}
+
+/// The chooser in `emit_once` on the shared-counter idiom: the per-lane branch around the
+/// reservation taken wave-wide by the program's own choice, not by `VICTORY_WAVE_WIDE=1`
+/// (which gives the same DXIL) and not by local waves (which refuse the count as data). An
+/// explicit `0` keeps the wave-wide branches out. The cases with one host wave's half out of
+/// the branch (`s0` of 34 and 40) both halves run and meet at the branch's shared-memory
+/// barriers: the dispatch would hang if a half stayed out.
+#[test]
+fn the_chooser_takes_the_shared_counter_idiom_wave_wide_by_default() {
+    let native = shared_counter_program();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    // (the reservation's count is in the ballot's mbcnt: the exchange's own pair, then the
+    // ballot's prefix)
+    assert_eq!(p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name().starts_with("v_mbcnt")).count(), 6);
+    assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "ds_add_rtn_u32"));
+    // the plain lowering keeps 64-lane waves: the shared memory sits where not every lane runs
+    let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
+    assert_eq!(wave, Some(64), "the branch region holds a write and a read of shared memory");
+    // the allocation idiom's count refuses the local waves as data (the reservation is no
+    // buffer atomic), at the reservation's own offset as in the original programs
+    let st = structure::structure(&p).expect("structure");
+    let at = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find(|i| i.name() == "ds_add_rtn_u32")
+        .map(|i| i.machine.offset)
+        .expect("the reservation");
+    let refused = lower::wave_local(&p, &st).expect_err("the local waves refuse the shared counter");
+    assert_eq!(refused.1, "a count or sum over the wave used as data");
+    assert_eq!(refused.0, at, "the refusal stands at the reservation");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let c = crate::dxbc::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let choose = |wide: Option<&str>| {
+        // SAFETY: the GPU tests hold ONE_AT_A_TIME while they read these switches.
+        unsafe {
+            std::env::set_var("VICTORY_WAVE_LOCAL", "0");
+            match wide {
+                Some(v) => std::env::set_var("VICTORY_WAVE_WIDE", v),
+                None => std::env::remove_var("VICTORY_WAVE_WIDE"),
+            }
+        }
+        let r = super::emit_once(&c, &native, &p, &st, &io, &res);
+        unsafe {
+            std::env::remove_var("VICTORY_WAVE_WIDE");
+            std::env::remove_var("VICTORY_WAVE_LOCAL");
+        }
+        r
+    };
+    let by_default = choose(None).expect("the program's own choice");
+    assert!(choose(Some("0")).is_err(), "an explicit 0 keeps the wave-wide branches out");
+    let forced = choose(Some("1")).expect("forced wave-wide branches");
+    assert_eq!(by_default.dxil, forced.dxil, "default and 1 take the same path");
+    lower::TEST_HOST_WAVE.set(was);
+    drop(_one);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = by_default.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // the console's run: the ballot's lanes take consecutive slots in the console's order
+    // (the first condition lane's slot is the counter's old value the join stored), and every
+    // branch lane reads its neighbour's value (across the halves) through shared memory
+    for (s0, s1) in [(0u32, 64u32), (10, 46), (34, 64), (40, 50), (0, 32), (0, 0), (64, 0)] {
+        let Some(out) = dispatched_words(&by_default, &[s0, s1], 192) else {
+            return;
+        };
+        eprintln!(
+            "dispatched_words s0 = {s0}, s1 = {s1}: slots {:?}, base {}",
+            &out[..64],
+            out[128]
+        );
+        for t in 0..64u32 {
+            let cond = s0 < 64 && t >= s0 && t < s1;
+            let branch = s0 < 64 && t >= s0;
+            if cond {
+                assert_eq!(
+                    out[t as usize],
+                    out[s0 as usize].wrapping_add(t - s0),
+                    "s0 = {s0}, s1 = {s1}: the slot of lane {t} after the first condition lane's"
+                );
+            } else {
+                assert_eq!(out[t as usize], 0, "s0 = {s0}, s1 = {s1}: lane {t} takes no slot");
+            }
+            assert_eq!(
+                out[64 + t as usize],
+                if branch { BASE + (t ^ 1) } else { 0 },
+                "s0 = {s0}, s1 = {s1}: the neighbour's value read back by lane {t}"
+            );
+            assert_eq!(
+                out[128 + t as usize],
+                out[128],
+                "s0 = {s0}, s1 = {s1}: lane {t} holds the same counter value as the wave"
+            );
+            if cond && t == s0 {
+                assert_eq!(
+                    out[128],
+                    out[t as usize],
+                    "s0 = {s0}, s1 = {s1}: the first condition lane's slot is the counter's value"
+                );
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: the shared counter's slots and both halves' reads");
 }
 
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.

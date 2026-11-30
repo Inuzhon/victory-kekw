@@ -620,6 +620,28 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
 }
 
+/// Whether a refusal is a wave reduction or a first-lane read that must see the other half
+/// of a console wave where a per-lane branch has the two host waves apart. A thread group
+/// that is one console wave can take the branch wave-wide instead (both host waves reach
+/// the exchange's group barrier, and EXEC still guards what each lane does there).
+pub(super) fn masked_halves(what: &str) -> bool {
+    what == "a wave reduction where not every lane runs"
+        || what == "a first-lane read where not every lane runs"
+}
+
+/// Whether a refusal is the reservation idiom's count or sum read where the reservation is
+/// not one [`wave_local`] knows ([`with_local_waves`]): a wave-wide result gone into
+/// something but a first lane's `buffer_atomic_add` on a shared counter — as when the
+/// reservation goes through the program's own shared memory (`ds_add_rtn_u32`, the two
+/// trail-attachment programs `vfx_proj_decal_trail:CS_UpdateProjDecalTrailAttachment`),
+/// which the console shares with its whole wave as the buffer counter. A thread group that
+/// is one console wave can take the branches wave-wide instead: both host waves reach every
+/// shared-memory barrier, and the count, the ballot and the prefix over it stay the
+/// console's ([`super::widen`]).
+pub(super) fn wave_count_as_data(what: &str) -> bool {
+    what == "a count or sum over the wave used as data"
+}
+
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {

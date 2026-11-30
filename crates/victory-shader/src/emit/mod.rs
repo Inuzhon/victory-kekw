@@ -644,20 +644,37 @@ fn emit_once(
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
+        // A wave reduction or first-lane read that wants the two host waves together where a
+        // per-lane branch has them apart: a group of one console wave can take that branch
+        // wave-wide (below), both halves reaching the exchange's barrier. The form without
+        // skips is where those two water programs (`CS_TransmissionVolumetrics` and
+        // `_VolumePortalsOnly`) stop; the form with scalars followed is where the two liquid
+        // trail programs (`CS_SpawnLiquidTrail_SampleDecalRaycastTriangleTest` and `_Nodes`)
+        // stop. A missing `VICTORY_WAVE_WIDE` lets these choose it; an explicit `0` or `1`
+        // decides for every program.
+        let mut without_skips_masked = false;
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
+                if *name == "without skips" {
+                    without_skips_masked = matches!(&again, Err(ShaderError::Unsupported { what, .. }) if lower::masked_halves(what));
+                }
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
             }
         }
+        // (the whole group is the one console wave: both of its host waves take the branch)
+        let one_wave = matches!(&native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
         // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
-        // has no barrier, stays on.
+        // has no barrier, stays on. A group of one console wave (`one_wave`) takes it too
+        // when a form without skips stops at a masked reduction or first-lane read: both
+        // host waves are the whole group, so every thread reaches the exchange's barrier.
+        // (Only with the variable unset: `VICTORY_WAVE_WIDE=0` turns this path off too.)
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
@@ -692,6 +709,28 @@ fn emit_once(
             && c.part(FourCC::ACCC).is_some()
             && matches!(&original, Err(ShaderError::Unsupported { what, .. })
                 if *what == lower::DIVERGENT_MASK_EXCHANGE);
+        // The reservation idiom through the program's own shared memory (`ds_add_rtn_u32`;
+        // the two trail-attachment programs `vfx_proj_decal_trail:
+        // CS_UpdateProjDecalTrailAttachment_8780f578` and `_Nodes`): the wave's first lane
+        // adds the count of a console-wide ballot to the program's shared counter, and every
+        // lane takes the counter's old value plus its prefix. `wave_local` refuses it (the
+        // reservation is no buffer atomic, [`lower::wave_count_as_data`]), and the forms keep
+        // 64-lane waves (the shared memory sits in one lane-branch region with its reads). A
+        // group of one console wave takes the branches wave-wide instead ([`widen`]): both
+        // host waves reach every shared-memory barrier, and the ballot, the count and the
+        // prefix over it stay the console's.
+        // (`f38f83439083b9ef` matches the shape too; its widened translation is not proven
+        // yet, so it stays out until its own task — an explicit `VICTORY_WAVE_WIDE=1` still
+        // reaches it. The trace-shadow family's count-as-data refusals are groups of several
+        // console waves, which a wave-wide branch would hold apart.)
+        const SHARED_COUNTER_UNPROVEN: [u8; 16] =
+            [0x61, 0x17, 0x29, 0x40, 0xe7, 0x2a, 0x47, 0xc7, 0x7a, 0xd1, 0xe2, 0x6d, 0x9d, 0xed, 0x0a, 0xf1];
+        let shared_counter = one_wave
+            && !matches!(c.digest, SHARED_COUNTER_UNPROVEN)
+            && matches!(lower::wave_local(p, st), Err((_, what)) if lower::wave_count_as_data(what));
+        // The one-console-wave group's own forms choosing the wave-wide branches, unless the
+        // variable says otherwise (an explicit `0` keeps them out).
+        let mut deep_masked = false;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -706,6 +745,7 @@ fn emit_once(
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
+                    deep_masked = matches!(&again, Err(ShaderError::Unsupported { what, .. }) if lower::masked_halves(what));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -713,7 +753,18 @@ fn emit_once(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                // DRED stopped at indirect dispatches of these two light-atlas programs
+                // on RTX 3060 with automatic widening. Keep their local-wave translations.
+                // An explicit WIDE=1 remains available to reproduce the issue.
+                const LIGHT_ATLAS_SPRITE: [u8; 16] =
+                    [0x92, 0x32, 0x87, 0x56, 0x09, 0x1f, 0x4d, 0xd7, 0x62, 0x49, 0x4d, 0xc0, 0x7e, 0x8d, 0x80, 0xac];
+                const LIGHT_ATLAS_TRAIL: [u8; 16] =
+                    [0xcb, 0xa7, 0x9e, 0xd7, 0xe1, 0xb4, 0xe5, 0x27, 0x3f, 0xa4, 0x89, 0x5a, 0x50, 0x2c, 0xef, 0x0a];
+                let auto_wide = wide_option.is_none()
+                    && one_wave
+                    && !matches!(c.digest, LIGHT_ATLAS_SPRITE | LIGHT_ATLAS_TRAIL)
+                    && (without_skips_masked || deep_masked || shared_counter);
+                if wide_on || driver_loop || auto_wide {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
