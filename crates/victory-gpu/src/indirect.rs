@@ -298,7 +298,7 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 /// takes the rest, so that every record after it runs empty too
 /// (`VICTORY_INDIRECT_REST=1`; off by default so one oversized record takes
 /// nothing and later valid draws still run).
-fn rest() -> u32 {
+pub(crate) fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
@@ -614,7 +614,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

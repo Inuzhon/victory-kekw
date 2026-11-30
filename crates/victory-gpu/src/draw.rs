@@ -548,6 +548,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// A global UAV barrier has ordered title buffer writes on this host
+    /// list, and no potentially writing command has followed it.
+    mesh_arguments_ordered: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1599,6 +1602,7 @@ impl State {
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mesh_arguments_ordered = false;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4386,8 +4390,13 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    let launch = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.launch.as_ref());
+                    if let Some((roots, _)) = launch {
+                        crate::launch::record(list, *roots, crate::launch::Launch::Direct(x));
+                    } else {
+                        // SAFETY: an open list with everything set.
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5077,6 +5086,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.mesh_arguments_ordered = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5087,6 +5097,7 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            self.mesh_arguments_ordered = false;
             self.batch = None;
         }
     }
@@ -5102,6 +5113,17 @@ impl State {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
+    }
+
+    /// A title synchronization invalidates the batch. Only a global host
+    /// UAV barrier also orders unknown producers of a mesh argument buffer.
+    pub(crate) fn title_barrier(&mut self, orders_buffers: bool) {
+        self.synced();
+        self.mesh_arguments_ordered |= orders_buffers;
+    }
+
+    fn mesh_arguments_need_barrier(&mut self) -> bool {
+        !std::mem::replace(&mut self.mesh_arguments_ordered, true)
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
@@ -5234,6 +5256,43 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        if kind == MESH && max == 1 && counter.is_none() && len >= 12
+            && args.offset(arguments).is_multiple_of(4)
+            && let Some((roots, _)) = &p.launch
+        {
+            // The record is consumed now. Issue any earlier coalesced draw
+            // before changing bindings or recording this one.
+            unsettle_indirect(list);
+            // A draw after a dispatch also ends that dispatch's cached
+            // argument batch, just as the ordinary batched draw does.
+            self.synced();
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            list.keep(&args.buffer);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect mesh launched at {arguments:#x}"), false));
+            self.mesh_scissor(list, true);
+            if self.mesh_arguments_need_barrier() {
+                // SAFETY: this open graphics list has flushed held work;
+                // the barrier orders all earlier shader writes to arguments.
+                unsafe { list.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+            }
+            let ran = crate::launch::record(list, *roots, crate::launch::Launch::Record(args.gpu(arguments)));
+            self.mesh_scissor(list, false);
+            if ran {
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+                self.drew(Some(p));
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("no mesh launch budget");
+            }
+            return ran;
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
@@ -5388,6 +5447,13 @@ impl State {
                 why("prepare failed");
                 return false;
             }
+            if kind == MESH && let Some((_, plain)) = &p.launch {
+                // A counted or multi-record call uses the normal mesh PSO.
+                // Both PSOs share the root signature already bound above.
+                unsafe { list.list.SetPipelineState(plain) };
+                self.host_pipeline = plain.as_raw() as usize;
+                list.keep(plain);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -5500,6 +5566,24 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn launched_mesh_orders_new_list_and_writers_once() {
+        let mut state = State::default();
+        assert!(state.mesh_arguments_need_barrier());
+        state.buffers_written();
+        state.synced(); // Cache invalidation alone does not order the GPU.
+        assert!(state.mesh_arguments_need_barrier());
+        assert!(!state.mesh_arguments_need_barrier());
+        state.buffers_written();
+        state.title_barrier(false); // Texture-only barrier.
+        assert!(state.mesh_arguments_need_barrier());
+        state.buffers_written();
+        state.title_barrier(true);
+        assert!(!state.mesh_arguments_need_barrier());
+        state.drew(None); // Unknown graphics writer.
+        assert!(state.mesh_arguments_need_barrier());
+    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {
