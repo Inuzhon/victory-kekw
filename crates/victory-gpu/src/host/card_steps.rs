@@ -3,6 +3,7 @@
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use super::*;
 use crate::shadow::Shadow;
@@ -627,6 +628,8 @@ fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
 struct Op {
     from: (Arc<Shadow>, usize),
     len: usize,
+    /// This slot reads the original GPU buffer for the whole submission.
+    direct: bool,
     /// Its place in the buffer between.
     at: u64,
     level: u32,
@@ -720,6 +723,58 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
 /// copy at its place ahead of them takes its bytes from ([`read_behind_placed`]).
 static DONE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Eligible slots, slots bound directly, slots filled on the card, CPU fills,
+/// and unique CopyBufferRegion reads omitted. Many slots share one read.
+static CONSTANTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn direct_constants() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DIRECT_CONSTANTS").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    })
+}
+
+pub(super) fn cpu_constants(count: u64) {
+    if count != 0 {
+        CONSTANTS[3].fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// A direct CBV is read at the draw, while the scratch CBV takes a snapshot
+/// before the lists. Exclude destinations that could change that snapshot.
+/// A shader-write declaration also excludes its entire UAV resource from
+/// concurrent constant-buffer use. The host copy itself must live in VRAM,
+/// where a later submission's refresh is ordered behind our GPU reads.
+fn writes_during(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut writes = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            let (address, size) = match step {
+                Step::GpuWrite(shadow, _, _) => {
+                    let (start, len) = shadow.span();
+                    (start as usize, len as usize)
+                }
+                Step::Copy(dst, _, len) => (*dst, *len),
+                Step::Placed(placed) => (placed.dst, placed.len),
+                _ => continue,
+            };
+            writes.push((address, address.saturating_add(size)));
+        }
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, writes);
+    joined
+}
+
+fn stable_constant(gpu: u64, address: usize, len: usize, left: u64, writes: &[(usize, usize)]) -> bool {
+    (1..=65536).contains(&len)
+        && gpu.is_multiple_of(256)
+        && len.next_multiple_of(256) as u64 <= left
+        && !touches(writes, address, address.saturating_add(len.next_multiple_of(256)))
+}
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -821,6 +876,9 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+        let mode = direct_constants();
+        let writes = mode.map(|_| writes_during(runs));
+        let mut eligible = 0;
         let mut room = HashMap::default();
         let mut end = 0u64;
         for &(i, level) in &chosen {
@@ -883,9 +941,14 @@ impl Host {
                     None => continue,
                 },
             };
+            let can_bind = matches!(to, To::Slot(..)) && from.carded() && writes.as_ref().is_some_and(|writes| {
+                stable_constant(from.gpu(src as u64), src, len, from.left(src as u64), writes)
+            });
+            eligible += u64::from(can_bind);
             ops.push(Op {
                 from: (from, src),
                 len,
+                direct: mode == Some(true) && can_bind,
                 at,
                 level,
                 to,
@@ -926,7 +989,7 @@ impl Host {
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
+            for op in ops.iter().filter(|op| op.level == level && !op.direct) {
                 let len = op.len as u64;
                 let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
                 // (Each place once.)
@@ -955,14 +1018,27 @@ impl Host {
                     && *index as usize / 4 % parts == part
                 {
                     // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    let (buffer, address) = if op.direct {
+                        (&op.from.0.buffer, op.from.0.gpu(op.from.1 as u64))
+                    } else {
+                        (&own.between, gpu + op.at)
+                    };
+                    crate::descriptor::constant_slot(*heap, *index, buffer, address, op.len as u32);
                 }
             }
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
-        DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
+        let slots = ops.iter().filter(|op| matches!(op.to, To::Slot(..))).count();
+        let direct = ops.iter().filter(|op| op.direct).count();
+        CONSTANTS[0].fetch_add(eligible, Ordering::Relaxed);
+        CONSTANTS[1].fetch_add(direct as u64, Ordering::Relaxed);
+        CONSTANTS[2].fetch_add((slots - direct) as u64, Ordering::Relaxed);
+        // Only keys left over from the shared scratch allocation correspond
+        // to actual copy commands eliminated for every user of that source.
+        CONSTANTS[4].fetch_add(places.len() as u64, Ordering::Relaxed);
+        DONE[0].fetch_add((ops.len() - copies - direct) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
-        DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        DONE[2].fetch_add(ops.iter().filter(|op| !op.direct).map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1022,6 +1098,12 @@ fn count_refusal(why: &'static str) {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
+    let counts = CONSTANTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if direct_constants().is_some() {
+        let [eligible, direct, gpu_fills, cpu_fills, skipped_copies] = counts;
+        tracing::info!(frames = frames as u64, eligible, direct, gpu_fills, cpu_fills, skipped_copies,
+            "table CBV fills in sample (VICTORY_DIRECT_CONSTANTS)");
+    }
     if stage() == 0 {
         return;
     }
@@ -1067,6 +1149,17 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_constant_respects_rounded_extent_and_writes() {
+        let writes = [(1000, 1200), (2048, 2304)];
+        assert!(stable_constant(0x1000, 1536, 480, 512, &writes));
+        assert!(!stable_constant(0x1010, 1536, 480, 512, &writes));
+        assert!(!stable_constant(0x1000, 1536, 480, 480, &writes));
+        assert!(!stable_constant(0x1000, 1537, 480, 512, &writes));
+        assert!(!stable_constant(0x1000, 1536, 0, 512, &writes));
+        assert!(!stable_constant(0x1000, 1536, 65537, 131072, &[]));
+    }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }

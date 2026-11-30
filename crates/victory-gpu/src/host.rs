@@ -8227,6 +8227,7 @@ impl HostList {
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        let mut cpu_constants = 0;
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
@@ -8258,7 +8259,9 @@ impl HostList {
                     }
                     (started, len)
                 }
-                &Step::Fill(dst, src, len, _) => {
+                Step::Fill(dst, src, len, to) => {
+                    let (dst, src, len) = (*dst, *src, *len);
+                    cpu_constants += u64::from(matches!(to, Some(card_steps::FillTo::Slot(..))));
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -8360,6 +8363,7 @@ impl HostList {
             bytes += copied as u64;
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
+        card_steps::cpu_constants(cpu_constants);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
