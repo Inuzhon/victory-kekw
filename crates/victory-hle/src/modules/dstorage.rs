@@ -35,6 +35,8 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod cache;
+
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -316,6 +318,7 @@ impl Io {
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
+    generation: u64,
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
@@ -329,7 +332,8 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Files { generation: NEXT.fetch_add(1, Ordering::Relaxed), first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
     }
 
     #[cfg(test)]
@@ -859,6 +863,7 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
+            cache::log_activity();
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
@@ -1451,6 +1456,14 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let access = cache::access(request);
+    let copy = |bytes: &[u8]| into_destination(request, size, |out| {
+        out[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    });
+    if let cache::Access::Hit(bytes) = &access {
+        return copy(bytes);
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1461,12 +1474,21 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    let decode = |out: &mut [u8]| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    };
+    if let cache::Access::Store(key) = access {
+        let mut bytes = vec![0; size];
+        let n = decode(&mut bytes)?;
+        bytes.truncate(n);
+        copy(&bytes)?;
+        cache::store(key, bytes);
+    } else {
+        into_destination(request, size, decode)?;
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1950,6 +1972,19 @@ mod tests {
             zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         packed.to_vec()
+    }
+
+    #[test]
+    fn repeated_compressed_reads_preserve_the_short_stream_tail() {
+        let packed = compress_zlib(b"abc");
+        let (_dir, file) = file_with(&packed);
+        for sentinel in [11, 22, 33, 44] {
+            let mut out = [sentinel; 8];
+            let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
+            execute(&r).unwrap();
+            assert_eq!(&out[..3], b"abc");
+            assert_eq!(&out[3..], &[sentinel; 5]);
+        }
     }
 
     #[test]

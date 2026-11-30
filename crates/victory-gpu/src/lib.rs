@@ -111,6 +111,11 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// Budget signal shared by optional CPU-side asset caches.
+#[cfg(windows)]
+pub fn host_memory_pressure() -> bool {
+    residency::pressured() || residency::critical_commit()
+}
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]
