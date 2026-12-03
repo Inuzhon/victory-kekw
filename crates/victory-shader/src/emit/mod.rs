@@ -107,6 +107,8 @@ mod lds;
 #[cfg(test)]
 mod lds_loop_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod mask_number_tests;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
