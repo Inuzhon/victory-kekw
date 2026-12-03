@@ -71,6 +71,12 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    gs_programs: usize,
+    gs_emitted: usize,
+    gs_validated: usize,
+    gs_pipelines: usize,
+    /// Native stages without an independent DXIL emitter.
+    skipped_stages: BTreeMap<HwStage, usize>,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +138,13 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.gs_programs += other.gs_programs;
+        self.gs_emitted += other.gs_emitted;
+        self.gs_validated += other.gs_validated;
+        self.gs_pipelines += other.gs_pipelines;
+        for (stage, count) in other.skipped_stages {
+            *self.skipped_stages.entry(stage).or_default() += count;
+        }
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -147,8 +160,8 @@ type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks<'a> {
-    pairs: &'a [(String, String)],
-    /// Shaders named in `VICTORY_PAIRS` (`vs+ps,...`, label substrings),
+    pairs: &'a [Vec<String>],
+    /// Shaders named in `VICTORY_PAIRS` (`vs+ps,vs+gs+ps,...`, label substrings),
     /// kept to build those pipelines after the walk.
     keep: Option<Kept>,
     validator: Option<Validator>,
@@ -284,11 +297,11 @@ pub fn run(
     if pipelines {
         Host::new(false).map_err(anyhow::Error::msg)?;
     }
-    let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
+    let pairs: Vec<Vec<String>> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
         .split(',')
-        .filter_map(|p| p.split_once('+'))
-        .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
+        .map(|p| p.split('+').map(str::trim).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|stages| matches!(stages.len(), 2 | 3) && stages.iter().all(|s| !s.is_empty()))
         .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
@@ -386,13 +399,21 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    println!(
+        "             {} emitted of {} geometry programs; {} validated, {} pipelines",
+        t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
+    );
+    if !t.skipped_stages.is_empty() {
+        println!("             stages without an independent emitter: {:?}", t.skipped_stages);
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
         let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
-        for (v, p) in &pairs {
-            let made = match (find(v), find(p)) {
-                (Some((_, vs, source)), Some((_, ps, pixel_source))) => if vs.stage == HwStage::Ms
+        for stages in &pairs {
+            let found: Option<Vec<_>> = stages.iter().map(|name| find(name)).collect();
+            let made = match found.as_deref() {
+                Some([(_, vs, source), (_, ps, pixel_source)]) => if vs.stage == HwStage::Ms
                     && emit::mesh_link_enabled()
                     && emit::mesh_requires_link(&vs.dxil).unwrap_or(false)
                 {
@@ -409,12 +430,16 @@ pub fn run(
                     host.mesh_pipeline(vs, ps)
                 } else {
                     host.pipeline(vs, ps)
-                }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
-            };
-            println!("pair {v} + {p}: {made}");
+                },
+                Some([(_, vs, _), (_, gs, _), (_, ps, _)])
+                    if (vs.stage, gs.stage, ps.stage) == (HwStage::Vs, HwStage::Gs, HwStage::Ps) => {
+                        host.geometry_pipeline(vs, gs, ps)
+                    }
+                _ => Err("not emitted".to_owned()),
+            }
+            .map(|_| "pipeline created".to_owned())
+            .unwrap_or_else(|e| e);
+            println!("pair {}: {made}", stages.join(" + "));
         }
     }
     let mut lines = t.lines;
@@ -728,6 +753,9 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
+        if matches!(p.stage, HwStage::Ls | HwStage::Hs | HwStage::Es) {
+            *t.skipped_stages.entry(p.stage).or_default() += 1;
+        }
         match victory_shader::spill::build(&p) {
             Ok(program) => {
                 t.translated += 1;
@@ -755,7 +783,7 @@ fn translate_programs(
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
                 let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
+                if graphics || compute || matches!(p.stage, HwStage::Ms | HwStage::Gs) {
                     t.io_programs += usize::from(graphics);
                     match io::raise(&program, &p) {
                         Ok(r) => {
@@ -886,7 +914,7 @@ fn check(
         && emit::mesh_requires_link(&shader.dxil).unwrap_or(false);
     if let Some(keep) = &checks.keep {
         let name = label();
-        if checks.pairs.iter().any(|(vs, ps)| name.contains(vs) || name.contains(ps)) {
+        if checks.pairs.iter().flatten().any(|stage| name.contains(stage)) {
             lock(keep).push((name, shader.clone(), source.to_vec()));
         }
     }
@@ -925,6 +953,8 @@ fn check(
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            HwStage::Gs => host::stub_vs(&shader)
+                .and_then(|vs| h.geometry_pipeline(&vs, &shader, stub_ps).map(drop)),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
@@ -994,6 +1024,12 @@ fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
             &mut t.ms_emitted,
             &mut t.ms_validated,
             &mut t.ms_pipelines,
+        ],
+        HwStage::Gs => [
+            &mut t.gs_programs,
+            &mut t.gs_emitted,
+            &mut t.gs_validated,
+            &mut t.gs_pipelines,
         ],
         _ => [
             &mut t.emit_programs,

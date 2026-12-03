@@ -482,4 +482,115 @@ mod tests {
             assert!(missing >= 24, "{name}: only {missing} texels need the stage");
         }
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn guest_geometry_reads_three_vertices_and_preserves_interpolants() {
+        use super::super::{
+            host::{Draw, Host},
+            lower,
+        };
+        use crate::fold::{Asm, int, sgpr, vgpr};
+        use crate::{HwStage, NativeProgram, io, native::StageIo, resource, spill, structure};
+
+        // Assemble a triangle that uses both single and paired ESGS loads.
+        let mut asm = Asm::default();
+        asm.sop2("s_bfe_i32", 0, sgpr(3), int(0x0008_0008));
+        asm.sop2("s_bfm_b64", 126, sgpr(0), int(0));
+        asm.sopc("s_cmp_eq_u32", sgpr(0), int(64));
+        asm.sop2("s_cselect_b64", 126, int(-1), sgpr(126));
+        asm.vop3("v_lshrrev_b32", 4, 0, &[int(16), vgpr(0)]);
+        asm.vop3("v_and_b32", 0, 0, &[int(0xffff), vgpr(0)]);
+        asm.vop3("v_and_b32", 5, 0, &[int(0xffff), vgpr(1)]);
+        for reg in [0, 4, 5] {
+            asm.vop3("v_lshlrev_b32", reg, 0, &[int(2), vgpr(reg)]);
+        }
+        asm.vop1("v_mov_b32", 6, int(0)); // private GSVS record
+        let ds = |op: u32, offsets: u32, registers: u32| {
+            [0xd800_0000 | op << 18 | offsets, registers]
+        };
+        asm.words.extend(ds(0x37, 5 << 8 | 4, 12 << 24)); // colour x, y (dword offsets)
+        asm.words.extend(ds(0x37, 7 << 8 | 6, 14 << 24)); // colour z, w
+        for (vertex, address) in [0, 4, 5].into_iter().enumerate() {
+            asm.words.extend(ds(0x37, 1 << 8, 8 << 24 | address)); // position x, y
+            asm.words.extend(ds(0x36, 8, 10 << 24 | address)); // position z (byte offset)
+            asm.words.extend(ds(0x36, 12, 11 << 24 | address)); // position w (byte offset)
+            asm.sopp("s_waitcnt", 0xc07f);
+            for component in [0, 2, 4, 6] {
+                let offset = vertex as u32 * 8 + component;
+                let value = 8 + component;
+                asm.words.extend(ds(
+                    0x0e, (offset + 1) << 8 | offset, (value + 1) << 16 | value << 8 | 6,
+                ));
+            }
+            asm.sopp("s_sendmsg", 0x22); // emit
+        }
+        asm.sopp("s_sendmsg", 0x12); // cut
+        asm.sopp("s_sendmsg", 0x03); // done
+        asm.sopp("s_endpgm", 0);
+        let native = NativeProgram {
+            stage: HwStage::Gs,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code: asm.words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let (vs, ps) = pass_through();
+        let container = Container::parse(&vs.dxil).unwrap();
+        let signature = super::super::signature(container.part(FourCC::OSG1).unwrap().data).unwrap();
+        let program = spill::build(&native).unwrap();
+        let structured = structure::structure(&program).unwrap();
+        let io = io::raise(&program, &native).unwrap();
+        let resources = resource::track(&program, &native.layout, native.stage, Some(&structured))
+            .unwrap();
+        let gs = lower::lower(&lower::Parts {
+            native: &native,
+            p: &program,
+            st: &structured,
+            io: &io,
+            res: &resources,
+            inputs: signature.clone(),
+            outputs: signature,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+
+        let Ok(device) = Host::new(false) else {
+            eprintln!("no SM 6.6 device; skipped draw");
+            return;
+        };
+        let root = device.root_signature(&vs, &ps).unwrap();
+        let draw = |gs, vertices: &[[f32; 8]; 3]| {
+            let pso = device.pipeline_with_gs(&root, &vs.dxil, gs, &ps.dxil).unwrap();
+            device.draw(&root, &pso, &Draw {
+                roots: Vec::new(),
+                textures: &[],
+                samplers: &[],
+                vertices: vertices.as_flattened(),
+                stride: 32,
+                size: (8, 8),
+                mesh_groups: 0,
+            })
+            .unwrap()
+        };
+        let vertices = [
+            [-1.0, 1.0, 0.3, 0.9, 0.25, 0.5, 0.75, 1.0],
+            [-1.0, -0.5, 0.6, 1.1, 0.1, 0.2, 0.3, 0.4],
+            [0.8, 1.0, 0.5, 1.2, 0.9, 0.7, 0.5, 0.3],
+        ];
+        // The guest program copies the first vertex's varying to every output.
+        let expected = vertices.map(|mut v| {
+            v[4..].copy_from_slice(&vertices[0][4..]);
+            v
+        });
+        let reference = draw(None, &expected);
+        assert!(reference.iter().any(|pixel| pixel[3] > 0.5));
+        let actual = draw(Some(gs.dxil.as_slice()), &vertices);
+        for (got, want) in actual.iter().zip(reference) {
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{got:?} / {want:?}");
+        }
+    }
 }

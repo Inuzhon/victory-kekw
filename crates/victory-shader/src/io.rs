@@ -302,6 +302,9 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             ];
             (loaded, &[][..], &ms.outputs[..])
         }
+        // The legacy geometry stage reads its signature from the ESGS ring
+        // and writes its stream through the GSVS ring, lowered together.
+        (StageIo::None, HwStage::Gs) => (Vec::new(), &[][..], &[][..]),
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
     let inputs: Vec<(Value, Input)> = p

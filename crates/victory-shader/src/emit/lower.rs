@@ -40,6 +40,7 @@ mod round16;
 #[path = "lower/amd.rs"]
 pub(super) mod amd;
 mod memory;
+mod geometry;
 pub(super) mod pair;
 
 mod minmax;
@@ -214,12 +215,16 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
 }
 
 fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+    let primitive_masks = (parts.native.stage == HwStage::Gs)
+        .then(|| geometry::primitive_masks(parts.p))
+        .transpose()
+        .map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        let mut lower = Lower::new_with(parts, &bad, rq);
+        let mut lower = Lower::new_with(parts, &bad, rq, primitive_masks);
         lower.particle_knee = knee;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
@@ -413,6 +418,7 @@ fn ir_dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
 
 struct Lower<'a> {
     s: Shader,
+    geometry: Option<geometry::Stream>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
@@ -1356,13 +1362,18 @@ pub(super) fn code_table_after() -> bool {
 impl<'a> Lower<'a> {
     #[cfg(test)]
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        Self::new_with(x, bad, rayquery::Plan::default())
+        Self::new_with(x, bad, rayquery::Plan::default(), None)
     }
 
     /// With `rq` the ray queries lifted to `RayQuery` ([`rayquery::analyze`]):
     /// the analyses below leave out what the lifted loops were (their LDS
     /// stack, their lane reads), which the program no longer runs.
-    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
+    fn new_with(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        rq: rayquery::Plan,
+        primitive_masks: Option<[Value; 2]>,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1373,6 +1384,10 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        let geometry = primitive_masks.map(|masks| {
+            s.geometry = Some(super::shader::Geometry { max_vertices: 3 });
+            geometry::Stream::new(&s.outputs, masks)
+        });
         // The console's early depth test, where it asks for one and the
         // switch is on (`VICTORY_EARLY_DEPTH`).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
@@ -1726,6 +1741,7 @@ impl<'a> Lower<'a> {
         }
         Lower {
             s,
+            geometry,
             x,
             bad,
             lane_fail: HashMap::new(),
@@ -2758,6 +2774,10 @@ impl<'a> Lower<'a> {
     fn inputs(&mut self) -> Result<(), Stop> {
         let io_inputs: HashMap<Value, Input> = self.x.io.inputs.iter().copied().collect();
         for &(reg, v) in &self.x.p.inputs {
+            if self.geometry.is_some() && let Some(n) = geometry::input(reg, self.x.native.wave64) {
+                self.vals.insert(v, Val::I32(self.s.m.i32(n)));
+                continue;
+            }
             let val = match reg {
                 Reg::S(_) if self.params.contains_key(&v) => continue, // loaded on first use
                 // Most programs only interpolate with them: loaded on first
@@ -4740,6 +4760,11 @@ impl<'a> Lower<'a> {
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
+            // The console's EXEC prologue selects the lanes with primitives.
+            // Every DXIL geometry invocation has one of those primitives.
+            Atom::Opaque(v) if self.geometry.as_ref().is_some_and(|s| s.primitive_masks.contains(&v)) => {
+                Ok(self.s.m.bool(true))
+            }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
@@ -6829,6 +6854,17 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if self.geometry.is_some() {
+            match inst.fields {
+                Fields::Ds { .. } => {
+                    return self.geometry_lds(inst).map_err(|why| unsupported(offset, why));
+                }
+                Fields::Sopp { imm } if inst.name() == "s_sendmsg" => {
+                    return self.geometry_message(imm).map_err(|why| unsupported(offset, why));
+                }
+                _ => {}
+            }
+        }
         // A lifted query's leftovers: a constant, or one of its getters.
         if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
             let k = self.s.m.i32(val);
