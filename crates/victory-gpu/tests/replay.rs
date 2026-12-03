@@ -1904,6 +1904,17 @@ fn a_frame_is_recorded_and_replayed() {
     assert_eq!(both.len(), 2);
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
+    let skipped = Options {
+        skip_shaders: vec!["a drawing".into()],
+        ..o
+    };
+    let both = play::replay(dir.path(), &skipped).unwrap();
+    assert!(both[0].1.picture.unwrap().1, "the comparison keeps the unchanged picture");
+    assert!(!both[1].1.picture.unwrap().1, "the skipped draws change the picture");
+    assert_ne!(
+        std::fs::read(folder.join("replay-unchanged.png")).unwrap(),
+        std::fs::read(folder.join("replay.png")).unwrap(),
+    );
     if debug {
         let q = device.cast::<ID3D12InfoQueue>().unwrap();
         // SAFETY: plain queries; messages read into buffers of their size.

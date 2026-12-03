@@ -476,10 +476,16 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
         };
         let mut b = player.prepare(options)?;
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
+        for _ in 1..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
             stamps_b.push(player.once(options, &mut b)?);
         }
+        // The two runs share the presented texture. Save each last picture
+        // while it still belongs to that run.
+        stamps_a.push(player.once(&plain, &mut a)?);
+        player.picture(&plain, &mut a.1)?;
+        stamps_b.push(player.once(options, &mut b)?);
+        player.picture(options, &mut b.1)?;
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
         out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
         return Ok(out);
@@ -3181,6 +3187,7 @@ impl Player {
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
         }
+        self.picture(o, &mut made.1)?;
         self.finish(o, made, &stamps)
     }
 
@@ -3247,7 +3254,6 @@ impl Player {
             let notes = self.merge_notes(o.loops)?;
             report.notes.extend(notes);
         }
-        self.picture(o, &mut report)?;
         if let Some(q) = &self.info {
             report.notes.extend(debug_messages(q));
         }
