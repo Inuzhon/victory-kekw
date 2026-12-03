@@ -1,5 +1,7 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+if not defined VICTORY_CACHE_DIR if not defined VICTORY_HOME set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache\play"
+if not defined VICTORY_PARTICLE_KNEE set "VICTORY_PARTICLE_KNEE=0.012"
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\Game"
 if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
 set "game=%VICTORY_GAME_DIR%\game_scarlett_master.exe"
