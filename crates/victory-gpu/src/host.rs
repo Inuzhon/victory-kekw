@@ -903,6 +903,7 @@ fn idle_reclaim() -> bool {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    crate::tilepool::probe_once();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -5586,6 +5587,7 @@ struct Handoff {
     number: u64,
     fence: u64,
     lists: Vec<Option<ID3D12CommandList>>,
+    mappings: Option<crate::tilepool::Mappings>,
     /// Where each run's lists begin in `lists`, and the runs at which
     /// another part begins.
     firsts: Vec<usize>,
@@ -9849,6 +9851,9 @@ impl Host {
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        if let Some(mappings) = h.mappings.take() {
+            crate::tilepool::apply(&self.queue, mappings);
+        }
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
         let signalled = unsafe {
@@ -10480,6 +10485,7 @@ impl Host {
                 number: this_submission,
                 fence: *submitted,
                 lists,
+                mappings: crate::tilepool::take_mappings(),
                 firsts,
                 parts,
                 take,
@@ -10509,6 +10515,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        if let Some(mappings) = crate::tilepool::take_mappings() {
+            crate::tilepool::apply(&self.queue, mappings);
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
@@ -16334,6 +16343,8 @@ impl Meter {
                         empty_staging_pool_mib = empty_staging >> 20,
                         "GPU memory"
                     );
+                    crate::shadow::log_take_blocks();
+                    crate::shadow::log_tiled_memory();
                 }
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =

@@ -195,6 +195,8 @@ mod pairmiss;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod tilepool;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]

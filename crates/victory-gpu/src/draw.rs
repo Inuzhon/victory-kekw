@@ -3272,6 +3272,7 @@ impl State {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
+            s.expose_gpu_write();
             Some(s)
         };
         let pipeline = self.pipeline;

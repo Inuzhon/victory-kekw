@@ -60,6 +60,7 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.gpu_landings.remove(&page);
         let before = self.written.insert(page, now).unwrap_or(0);
         if self.sync_epochs {
             WRITTEN_EPOCHS.set(page, now);
@@ -75,6 +76,28 @@ impl Journal {
             }
         }
         before
+    }
+
+    /// A GPU result is not a new CPU write. Keep its source view and the
+    /// last non-GPU write so a pending owner can distinguish an alias echo.
+    fn note_landing(&mut self, page: usize, parts: u16, now: u64, source: usize) -> u64 {
+        let cpu = self.gpu_landings.get(&page).map_or_else(
+            || self.written.get(&page).copied().unwrap_or(0), |entry| entry.2);
+        let before = self.note(page, parts, now);
+        self.gpu_landings.insert(page, (source, now, cpu));
+        before
+    }
+
+    fn foreign_gpu_since(&self, page: usize, taken: u64) -> bool {
+        taken != 0 && self.gpu_landings.get(&page).is_some_and(|&(source, gpu, cpu)| {
+            source != page && gpu > taken && cpu <= taken
+        })
+    }
+
+    fn gpu_only_since(&self, page: usize, taken: u64) -> bool {
+        taken != 0 && self.gpu_landings.get(&page).is_some_and(|&(_, gpu, cpu)| {
+            gpu > taken && cpu <= taken
+        })
     }
 
     /// The parts of `page` written by an asking after `taken`.
@@ -234,6 +257,8 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Page -> (GPU landing's source view page, landing epoch, last CPU epoch).
+    gpu_landings: BTreeMap<usize, (usize, u64, u64)>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -323,6 +348,17 @@ impl PageEpochs {
         // Exclusive `JOURNAL` write lock serializes writers; plain Release store avoids x86 CAS loop.
         let leaf = unsafe { &*leaf_ptr };
         leaf[page & (Self::L2_LEN - 1)].store(now, Release);
+    }
+
+    fn slot(&self, page: usize) -> Option<&std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::Ordering::Acquire;
+        let mid = self.0.get(page >> Self::L0_SHIFT)?.load(Acquire);
+        // SAFETY: published nodes of the epoch table are never freed.
+        let mid = unsafe { mid.as_ref() }?;
+        let leaf = mid[(page >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+        // SAFETY: published leaves likewise remain allocated.
+        let leaf = unsafe { leaf.as_ref() }?;
+        Some(&leaf[page & (Self::L2_LEN - 1)])
     }
 
     fn all_within(&self, first: usize, last: usize, taken: &[std::sync::atomic::AtomicU64], ranged: u64) -> bool {
@@ -511,6 +547,7 @@ static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    gpu_landings: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -3218,11 +3255,11 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             }
         }
         for (block, parts) in blocks {
-            before.push((block, j.note(block, parts, now)));
+            before.push((block, j.note_landing(block, parts, now, block)));
         }
-        for (_, others) in &elsewhere {
+        for (source, others) in &elsewhere {
             for other in others {
-                j.note(other / PAGE, WHOLE, now);
+                j.note_landing(other / PAGE, WHOLE, now, source / PAGE);
             }
         }
     }
@@ -3237,6 +3274,41 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
 pub(crate) fn block_published(block: usize) -> bool {
     published(block * BLOCK, (block + 1) * BLOCK)
 }
+
+/// A guarded physical alias received only another view's GPU result since
+/// this copy took it. A title write opens the guards before its bytes change;
+/// an unrecorded write therefore makes this false as well.
+pub(crate) fn foreign_gpu_landing(block: usize, taken: u64) -> bool {
+    block_published(block) && journal().foreign_gpu_since(block, taken)
+}
+
+/// No CPU store since the reference, but one or more GPU landings. Unlike
+/// `foreign_gpu_landing`, this does not depend on which source a batched
+/// note lists last: the last CPU epoch is invariant under GPU note order.
+pub(crate) fn gpu_only_landing(block: usize, taken: u64) -> Option<GpuLanding> {
+    let j = journal();
+    if !j.gpu_only_since(block, taken) { return None; }
+    let seen = *j.written.get(&block)?;
+    let epoch = WRITTEN_EPOCHS.slot(block)?;
+    let proof = GpuLanding { block, seen, epoch };
+    proof.valid().then_some(proof)
+}
+
+/// A GPU-only history as observed before a conditional store. A CPU store
+/// clears publication before changing bytes; a subsequent asking may
+/// publish again, but then changes the epoch. Both are checked around CAS.
+pub(crate) struct GpuLanding {
+    block: usize,
+    seen: u64,
+    epoch: &'static std::sync::atomic::AtomicU64,
+}
+
+impl GpuLanding {
+    pub(crate) fn valid(&self) -> bool {
+        block_published(self.block) && self.epoch.load(std::sync::atomic::Ordering::Acquire) == self.seen
+    }
+}
+
 
 /// Whether shaders' writes went into a page of `[at, at + len)` in the last
 /// `frames` frames.
@@ -4813,9 +4885,41 @@ mod parts_tests {
     }
 
     #[test]
+    fn gpu_landings_do_not_hide_cpu_writes_from_a_pending_alias() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            gpu_landings: BTreeMap::new(),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(), ahead_asked: 0, kept: false, sync_epochs: false,
+        };
+        // The CPU's initial data was taken at 4. Two foreign GPU results
+        // arrive afterwards; neither is a CPU store to merge under flight.
+        j.note(9, WHOLE, 3);
+        j.note_landing(9, 1, 5, 7);
+        assert!(j.foreign_gpu_since(9, 4));
+        assert!(!j.foreign_gpu_since(9, 0));
+        assert!(!j.foreign_gpu_since(9, 5));
+        j.note_landing(9, 2, 7, 11);
+        assert!(j.foreign_gpu_since(9, 4));
+        // A real partial CPU write makes the alias unsafe to classify as
+        // GPU-only, even if another GPU result is observed after it.
+        j.note(9, 4, 8);
+        assert!(!j.foreign_gpu_since(9, 4));
+        j.note_landing(9, 1, 9, 7);
+        assert!(!j.foreign_gpu_since(9, 4));
+        assert!(j.foreign_gpu_since(9, 8));
+        // This view's own landing does not request an alias wait.
+        j.note_landing(9, 1, 10, 9);
+        assert!(!j.foreign_gpu_since(9, 8));
+        assert!(j.gpu_only_since(9, 8));
+        assert!(!j.gpu_only_since(9, 4), "GPU notes never erase the CPU write at 8");
+    }
+
+    #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            gpu_landings: BTreeMap::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

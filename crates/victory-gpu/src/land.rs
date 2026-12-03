@@ -28,6 +28,14 @@
 //! read-only title views: they stay as they are, no protection changes, and
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
+//!
+//! Different virtual views can also have different host GPU copies of one
+//! physical page. Their landings are serialized by the common physical
+//! address, with the mapping held before the copy's merge locks. A journal
+//! proof distinguishes GPU-only changes from CPU stores: changed GPU dwords
+//! stay whole, rather than combining equal bytes from one owner's old value
+//! with another owner's output. Conditional stores recheck the proof and
+//! preserve CPU byte writes when it no longer holds.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -38,6 +46,27 @@ pub(crate) const BLOCK: usize = 64 << 10;
 const PAGE: usize = 4096;
 /// About this many bytes to a job.
 const JOB: usize = 256 << 10;
+
+/// Separate virtual views can land on the same physical page. A copy's
+/// own merge lock does not exclude another copy of that page.
+static PHYSICAL_LANDINGS: [Mutex<()>; 1024] = [const { Mutex::new(()) }; 1024];
+
+/// Acquire before a copy's merge locks. The unguarded view lookup is only
+/// a hint to wait; physical identity is checked again under this guard in
+/// `piece_at`. Ordinary pieces keep the nonblocking mapping fast path.
+pub(crate) fn alias_reading(pieces: impl Iterator<Item = (usize, usize)>) -> Option<crate::watch::Reading> {
+    if !beside_on() || !crate::toggled!("VICTORY_ALIAS_LAND_WORDS") { return None; }
+    let (mut first, mut last, mut aliased) = (usize::MAX, 0, false);
+    for (at, len) in pieces {
+        if len == 0 { continue; }
+        first = first.min(at);
+        last = last.max(at.saturating_add(len));
+        if !aliased {
+            aliased = crate::inplace::pages_of(at / BLOCK * BLOCK).len() > 1;
+        }
+    }
+    (aliased && first < last).then(|| crate::watch::title_memory_reading_of(first, last - first))
+}
 
 /// See the file.
 pub(crate) fn on() -> bool {
@@ -609,7 +638,10 @@ impl Notes {
 ///
 /// # Safety
 /// `now` and `held` are ours from 0 to the last part's end, and nothing but
-/// the card writes `now` there, nothing but this call `held`.
+/// the card writes `now` there, nothing but this call `held`. `reading`, if
+/// present, covers the whole piece and was acquired before the copy's merge
+/// locks; no recursive read of the mapping lock is taken here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn piece(
     title: usize,
     now: *const u8,
@@ -618,9 +650,10 @@ pub(crate) unsafe fn piece(
     take: bool,
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
+    reading: Option<&crate::watch::Reading>,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy, reading) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -637,6 +670,7 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    inherited: Option<&crate::watch::Reading>,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
@@ -645,8 +679,24 @@ unsafe fn piece_at(
     // view's address stays where the title sees `title`. Not waited for: if
     // a change is under way, what the record of the views says now does
     // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let reading = (beside && inherited.is_none()).then(|| crate::watch::title_memory_reading_of_now(title, end)).flatten();
+    let stable = inherited.is_some() || reading.is_some();
+    let beside = if stable || beside && anytime() { crate::inplace::beside(title, end) } else { None };
+    let physical = if stable && beside.is_some() && crate::toggled!("VICTORY_ALIAS_LAND_WORDS") {
+        crate::inplace::beside_page(title / BLOCK * BLOCK)
+            .filter(|(_, views)| views.iter().filter(|&&view| view != 0).count() > 1)
+            .map(|(page, _)| page)
+    } else { None };
+    let _physical = physical.map(|page| {
+        PHYSICAL_LANDINGS[(page / BLOCK) % PHYSICAL_LANDINGS.len()].lock().unwrap_or_else(|e| e.into_inner())
+    });
+    // SAFETY: the piece keeps its copy alive until its notes have landed.
+    let owner = unsafe { copy.as_ref() };
+    let proof = physical.and(owner).and_then(|copy| copy.gpu_only_landing(title / BLOCK));
+    // Alias notes must be visible to the next physical owner before the
+    // stripe is released. Other pages keep the batched journal fast path.
+    let mut alias_notes = Notes::default();
+    let notes = if physical.is_some() { &mut alias_notes } else { notes };
     count(stat::PIECES, 1);
     count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
     // The pages that differ, before any is written: none, and the guard
@@ -690,7 +740,13 @@ unsafe fn piece_at(
         }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
-        let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        let merge = |take| unsafe {
+            if let Some(proof) = &proof {
+                crate::safecopy::merge_words(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take, &|| proof.valid())
+            } else {
+                crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take)
+            }
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
@@ -746,6 +802,9 @@ unsafe fn piece_at(
     count(stat::MISSING, missing);
     crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
     crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    if physical.is_some() {
+        notes.flush();
+    }
     dwords * 4
 }
 

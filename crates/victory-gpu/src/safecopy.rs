@@ -83,6 +83,24 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_cas",
+    ".globl victory_safe_cas_at",
+    ".globl victory_safe_cas_after",
+    ".globl victory_safe_cas_failed",
+    // rcx destination dword, edx expected, r8d replacement. The low half
+    // returned is the observed dword; bit 32 means memory was accessible.
+    "victory_safe_cas:",
+    "mov eax, edx",
+    "victory_safe_cas_at:",
+    "lock cmpxchg dword ptr [rcx], r8d",
+    "victory_safe_cas_after:",
+    "mov edx, 1",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "ret",
+    "victory_safe_cas_failed:",
+    "xor eax, eax",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -222,6 +240,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_cas(dst: *mut u8, expected: u32, replacement: u32) -> u64;
+    fn victory_safe_cas_at();
+    fn victory_safe_cas_after();
+    fn victory_safe_cas_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -346,6 +368,93 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
     out
 }
 
+/// Merges a GPU result after only GPU landings changed title memory since
+/// `held` was taken. A shader's changed dword must stay a dword: selecting
+/// bytes from another GPU owner's value can synthesize a third value
+/// neither shader wrote. Unchanged dwords stay with the other owner.
+/// CPU stores require [`merge`] instead, including stores to one byte of a
+/// dword. `valid` checks the caller's GPU-only journal proof again. Each
+/// store is conditional on the title dword observed before that check; a
+/// lost proof or a conflicting CPU store takes the byte merge instead.
+///
+/// # Safety
+/// [`merge`]'s. `valid` must be false after any CPU store since the caller's
+/// GPU-only proof, including after a store is noted and guards rearmed.
+pub(crate) unsafe fn merge_words(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool,
+    valid: &impl Fn() -> bool) -> Merged {
+    let mut out = Merged { there: true, ..Merged::default() };
+    let mut at = 0;
+    let mut last_new = usize::MAX;
+    while at < len {
+        let n = (4 - (title.addr() + at) % 4).min(len - at);
+        if n != 4 {
+            // SAFETY: this partial dword is within the caller's stretch.
+            let part = unsafe { merge(title.add(at), now.add(at), held.add(at), n, take) };
+            out.new += part.new;
+            out.dwords += part.dwords;
+            out.there &= part.there;
+        } else {
+            // SAFETY: one complete dword of the caller's source and reference.
+            let (new, old) = unsafe {
+                (u32::from_ne_bytes(now.add(at).cast::<[u8; 4]>().read_volatile()), held.add(at).cast::<u32>().read_unaligned())
+            };
+            if new != old {
+                let block = (title.addr() + at) / 32;
+                out.new += u64::from(block != last_new);
+                last_new = block;
+                let mut there = 0u32;
+                // Read before checking the proof: a CPU store which starts
+                // afterwards must either change this dword (CAS fails), or
+                // invalidate the proof checked again after the CAS.
+                // SAFETY: the title's dword is read through the fault exit.
+                let mut ok = unsafe { copy((&mut there as *mut u32).cast(), title.add(at), 4) };
+                let mut byte_merge = ok && !valid();
+                if ok && !byte_merge && there != new {
+                    // SAFETY: one aligned dword; a fault uses the same
+                    // containment as the other title-memory accesses.
+                    let result = unsafe { victory_safe_cas(title.add(at), there, new) };
+                    ok = result >> 32 != 0;
+                    byte_merge = ok && result as u32 != there;
+                    if ok && !byte_merge {
+                        out.dwords += 1;
+                        if !valid() {
+                            // A CPU store may have put even the same value
+                            // back. Restore the byte-merge result only if
+                            // nobody changed our dword after the first CAS.
+                            let mut bytes = there.to_ne_bytes();
+                            let old_bytes = old.to_ne_bytes();
+                            for (i, byte) in new.to_ne_bytes().into_iter().enumerate() {
+                                if byte != old_bytes[i] { bytes[i] = byte; }
+                            }
+                            let merged = u32::from_ne_bytes(bytes);
+                            if merged != new {
+                                // SAFETY: the same aligned title dword.
+                                let back = unsafe { victory_safe_cas(title.add(at), new, merged) };
+                                ok = back >> 32 != 0;
+                                out.dwords += u64::from(ok && back as u32 == new);
+                            }
+                        }
+                    }
+                }
+                if byte_merge {
+                    // SAFETY: the same bounded dword; the usual merge reads
+                    // title memory afresh and preserves its other bytes.
+                    let done = unsafe { merge(title.add(at), now.add(at), held.add(at), 4, take) };
+                    out.dwords += done.dwords;
+                    ok = done.there;
+                }
+                out.there &= ok;
+                if (ok || take) && !byte_merge {
+                    // SAFETY: the caller's reference contains this dword.
+                    unsafe { held.add(at).cast::<u32>().write_unaligned(new) };
+                }
+            }
+        }
+        at += n;
+    }
+    out
+}
+
 /// Whether the `len` bytes at `a` and `b` differ.
 ///
 /// # Safety
@@ -459,6 +568,10 @@ fn small_copy() -> usize {
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
+    let (from, to) = (victory_safe_cas_at as *const () as usize, victory_safe_cas_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_cas_failed as *const () as usize);
+    }
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
@@ -477,6 +590,91 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_owners_keep_changed_words_whole_but_cpu_bytes_still_merge() {
+        assert!(super::on());
+        let held = [0x1122aa44u32, 0x55667788, 0x01020304];
+        let gpu = [0x11223344u32, 0x55bb7788, 0x01020304];
+        let mut old = held;
+        let mut title = [0x00000017u32, 0x00000018, 0x00000019];
+        // SAFETY: disjoint arrays of three dwords, on one stack page.
+        let done = unsafe { super::merge_words(title.as_mut_ptr().cast(), gpu.as_ptr().cast(), old.as_mut_ptr().cast(), 12, true, &|| true) };
+        assert!(done.there);
+        assert_eq!(title, [gpu[0], gpu[1], 0x00000019]);
+        assert_eq!(old, gpu);
+
+        // The CPU's low byte and the GPU's third byte of one word coexist.
+        let mut old = [1u8, 2, 3, 4];
+        let gpu = [1u8, 2, 8, 4];
+        let mut title = [7u8, 2, 3, 4];
+        // SAFETY: three disjoint arrays of four bytes.
+        let done = unsafe { super::merge(title.as_mut_ptr(), gpu.as_ptr(), old.as_mut_ptr(), 4, true) };
+        assert!(done.there);
+        assert_eq!(title, [7, 2, 8, 4]);
+        assert_eq!(old, gpu);
+    }
+
+    #[test]
+    fn gpu_word_merge_leaves_bytes_outside_a_partial_piece() {
+        assert!(super::on());
+        for from in 0..4 {
+            for len in 1..13 {
+                let mut title = [9u32; 5];
+                let mut old = [0u8; 20];
+                let gpu = [0x5au8; 20];
+                // SAFETY: bounded parts of three disjoint local arrays.
+                let done = unsafe {
+                    super::merge_words(title.as_mut_ptr().cast::<u8>().add(from), gpu.as_ptr().add(from), old.as_mut_ptr().add(from), len, true, &|| true)
+                };
+                assert!(done.there);
+                let bytes: Vec<u8> = title.iter().flat_map(|word| word.to_ne_bytes()).collect();
+                let mut expected: Vec<u8> = [9u32; 5].iter().flat_map(|word| word.to_ne_bytes()).collect();
+                expected[from..from + len].fill(0x5a);
+                assert_eq!(bytes, expected);
+                assert_eq!(&old[from..from + len], &gpu[from..from + len]);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_word_merge_preserves_cpu_stores_at_both_sides_of_cas() {
+        assert!(super::on());
+        for scenario in 0..4 {
+            let mut title = 0x00000017u32;
+            let mut held = 0x1122aa44u32;
+            let gpu = 0x11223344u32;
+            let into = &mut title as *mut u32;
+            let calls = std::cell::Cell::new(0);
+            let valid = || {
+                let call = calls.get() + 1;
+                calls.set(call);
+                // Inject a CPU store exactly between observation and CAS,
+                // or after our first CAS but before checking its proof.
+                if call == 1 && (scenario == 0 || scenario == 3) {
+                    // SAFETY: our live title dword; no Rust reference covers it.
+                    unsafe { into.cast::<u8>().write(if scenario == 0 { 0x77 } else { 0x88 }) };
+                }
+                if call == 2 && scenario == 2 {
+                    // SAFETY: the same title dword, after the first CAS.
+                    unsafe { into.write(0x99aabbcc) };
+                }
+                !((scenario == 3 && call == 1) || ((scenario == 1 || scenario == 2) && call == 2))
+            };
+            // SAFETY: three disjoint dwords; the callback models publication.
+            let done = unsafe { super::merge_words(into.cast(), (&gpu as *const u32).cast(), (&mut held as *mut u32).cast(), 4, true, &valid) };
+            assert!(done.there);
+            assert_eq!(held, gpu);
+            assert_eq!(title, [0x00003377, 0x00003317, 0x99aabbcc, 0x00003388][scenario]);
+        }
+    }
+
+    #[test]
+    fn gpu_word_cas_reports_a_missing_page() {
+        assert!(super::on());
+        // SAFETY: the assembly's documented failing exit contains the fault.
+        assert_eq!(unsafe { super::victory_safe_cas(std::ptr::null_mut(), 1, 2) }, 0);
+    }
+
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
