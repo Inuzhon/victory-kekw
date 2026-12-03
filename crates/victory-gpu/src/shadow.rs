@@ -8843,7 +8843,7 @@ fn find_buffer(
     max_size: u64,
     address: u64,
     end: u64,
-) -> Option<(u64, usize)> {
+) -> Option<(&(u64, usize), &Entry)> {
     let lowest = end.saturating_sub(max_size);
     if lowest > address {
         return None;
@@ -8851,7 +8851,6 @@ fn find_buffer(
     map.range((lowest, 0)..=(address, usize::MAX))
         .rev()
         .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k)
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -8944,8 +8943,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(1)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    let entry = state.map.get(&key)?;
+    let (key, entry) = find_buffer(&state.map, state.max_size(), address, end)?;
     Some((key.0, entry.end - key.0))
 }
 
@@ -9089,8 +9087,8 @@ fn take_longer() -> bool {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    state.map.get(&key)?.shadow.clone()
+    let (_, entry) = find_buffer(&state.map, state.max_size(), address, end)?;
+    entry.shadow.clone()
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -9255,9 +9253,9 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     };
     {
         let state = buffers_read();
-        match find_buffer(&state.map, state.max_size(), address, end).and_then(|k| state.map.get(&k)) {
+        match find_buffer(&state.map, state.max_size(), address, end) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -9271,7 +9269,7 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
     }
     let mut state = buffers();
-    let Some(key) = find_buffer(&state.map, state.max_size(), address, end) else {
+    let Some((&key, _)) = find_buffer(&state.map, state.max_size(), address, end) else {
         return BufferHit::Miss;
     };
     let Some(entry) = state.map.get_mut(&key) else {
@@ -9703,8 +9701,7 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let state = buffers_read();
-    let key = find_buffer(&state.map, state.max_size(), address, end)?;
-    let entry = state.map.get(&key)?;
+    let (key, entry) = find_buffer(&state.map, state.max_size(), address, end)?;
     Some((key.0, entry.end - key.0))
 }
 
@@ -11728,7 +11725,7 @@ mod buffer_lookup_tests {
         {
             let state = buffers_read();
             assert_eq!(
-                find_buffer(&state.map, state.max_size(), target, target + 64),
+                find_buffer(&state.map, state.max_size(), target, target + 64).map(|(&key, _)| key),
                 Some((base, outer_id))
             );
         }
@@ -11761,17 +11758,15 @@ mod buffer_lookup_tests {
         state.insert(2, base + 0x1000, small);
         assert_eq!(state.max_size(), huge);
         assert_eq!(
-            find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040),
+            find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040)
+                .map(|(&key, _)| key),
             Some((base, 1))
         );
 
         // Removing the largest buffer tightens `max_size` to the remaining buffers.
         assert!(state.remove(1, base).is_some());
         assert_eq!(state.max_size(), small);
-        assert_eq!(
-            find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040),
-            None
-        );
+        assert!(find_buffer(&state.map, state.max_size(), base + 0x2000, base + 0x2040).is_none());
 
         // Entries starting further back than `max_size` are not visited on a miss.
         let mut stale = BTreeMap::new();
@@ -11782,7 +11777,7 @@ mod buffer_lookup_tests {
                 shadow: None,
             },
         );
-        assert_eq!(find_buffer(&stale, small, base + 512, base + 576), None);
+        assert!(find_buffer(&stale, small, base + 512, base + 576).is_none());
 
         // Also exercise global `register` / `unregister` tightening `max_size`.
         register(0x7e00_0001, base, huge);
