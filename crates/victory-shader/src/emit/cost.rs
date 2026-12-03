@@ -1,8 +1,8 @@
 //! Switches of the rewrites that make translated shaders cheaper on any
 //! host (the `VICTORY_RDNA_FLOAT` rewrites of [`super::rdna`] are the ones
-//! that apply only on the console's own kind of hardware). Each rewrite is exact (the program stores the same bits
-//! with it as without) and on unless its switch is `0`; every switch is read
-//! by the translation, so each is part of [`super::translation_fingerprint`]
+//! that apply only on the console's own kind of hardware). The maximum/minimum
+//! and median rewrites default to on. The multiply experiment requires
+//! `VICTORY_MUL_SELF=1`. Each switch is part of [`super::translation_fingerprint`]
 //! (`build.rs` lists the `VICTORY_*` names in this crate's source).
 //!
 //! | Switch | Rewrite |
@@ -15,7 +15,7 @@
 //! denormals are not here: the float lowering does not flush denormals
 //! (`lower/minmax.rs`), so there is nothing for them to leave out.
 
-use std::sync::OnceLock;
+use std::{ffi::OsString, sync::OnceLock};
 
 /// One rewrite of this module's table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +37,16 @@ const SWITCHES: [(Rewrite, &str); 3] = [
 ];
 
 /// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
-fn from_environment() -> u32 {
+fn configured(mut get: impl FnMut(&str) -> Option<OsString>) -> u32 {
     SWITCHES
         .iter()
-        .filter(|(_, name)| std::env::var_os(name).is_none_or(|v| v != "0"))
+        .filter(|(rewrite, name)| {
+            let value = get(name);
+            match rewrite {
+                Rewrite::LegacyMulSelf => value.is_some_and(|v| v == "1"),
+                _ => value.is_none_or(|v| v != "0"),
+            }
+        })
         .fold(0, |set, (r, _)| set | *r as u32)
 }
 
@@ -51,7 +57,7 @@ pub(crate) fn on(r: Rewrite) -> bool {
         return set & r as u32 != 0;
     }
     static SET: OnceLock<u32> = OnceLock::new();
-    *SET.get_or_init(from_environment) & r as u32 != 0
+    *SET.get_or_init(|| configured(|name| std::env::var_os(name))) & r as u32 != 0
 }
 
 #[cfg(test)]
@@ -89,9 +95,10 @@ mod tests {
     }
 
     #[test]
-    fn the_rewrites_are_on_unless_a_switch_says_0() {
-        // (the tests run without the switches set)
-        assert_eq!(from_environment(), ALL);
+    fn the_multiply_rewrite_requires_explicit_opt_in() {
+        assert_eq!(configured(|_| None), ALL & !(Rewrite::LegacyMulSelf as u32));
+        assert_eq!(configured(|name| (name == "VICTORY_MUL_SELF").then(|| "1".into())), ALL);
+        assert_eq!(configured(|_| Some("0".into())), 0);
         with(Rewrite::Med3Clamp as u32, || {
             assert!(on(Rewrite::Med3Clamp));
             assert!(!on(Rewrite::MinMaxNonzero));
