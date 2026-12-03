@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
+use super::cost::{self, Rewrite};
 use super::shader::{Shader, flags};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
@@ -4612,6 +4613,14 @@ impl<'a> Lower<'a> {
     }
 
     /// `0 × anything = 0`, as in D3D9.
+    ///
+    /// On a host that is not the console's own kind of hardware the two tests
+    /// for a zero factor are always written. Where both factors are the same
+    /// value they are left out (`VICTORY_MUL_SELF`): a zero squared is `+0`
+    /// as the tests would have it, and no other value is a zero times an
+    /// infinity or no number, the one product they make a zero of. The module
+    /// already writes one comparison and no `or` there, so what is left out
+    /// is that comparison and the select after it.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
@@ -4638,6 +4647,9 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
+        if a == b && cost::on(Rewrite::LegacyMulSelf) {
+            return m;
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);

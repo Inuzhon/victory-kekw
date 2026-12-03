@@ -12,6 +12,7 @@ use crate::emit::cost::{self, Rewrite};
 
 const NONZERO: u32 = Rewrite::MinMaxNonzero as u32;
 const CLAMP: u32 = Rewrite::Med3Clamp as u32;
+const SELF: u32 = Rewrite::LegacyMulSelf as u32;
 
 /// `body` translated with exactly the rewrites of `set` on, and the counts
 /// of what was written.
@@ -105,7 +106,7 @@ fn agree(what: &str, body: &[u32], operands: usize, fewer: u32) -> (Census, Cens
     let want = stored(&none, &cases);
     let mut all_counts = none_counts.clone();
     let alone: &[u32] = if operands <= 2 {
-        &[NONZERO, CLAMP]
+        &[NONZERO, CLAMP, SELF]
     } else {
         &[]
     };
@@ -151,6 +152,7 @@ const V_MAX_F32: u16 = 0x110;
 const V_MAX3_F32: u16 = 0x154;
 const V_MED3_F32: u16 = 0x157;
 const V_MUL_F32: u16 = 0x108;
+const V_MUL_LEGACY_F32: u16 = 0x107;
 const V_ADD_F32: u16 = 0x103;
 const V_FMA_F32: u16 = 0x14B;
 /// Inline constants 0, 1.0, -1.0, 2.0 and -2.0 as VOP3 sources.
@@ -242,6 +244,32 @@ fn the_median_of_a_value_and_two_constants_is_a_clamp() {
     body.extend(vop3(V_MED3_F32, 0, v(1), LITERAL, ONE));
     body.push(0x7FC0_0000);
     agree("med3(x, NaN, 1)", &body, 1, 0);
+}
+
+/// A legacy product of a value with itself is the plain product: a zero
+/// squared is `+0`, which is what the two tests for a zero factor give, and no
+/// other value is a zero times an infinity or no number. Two different values
+/// keep the tests, and so does a value that is not the same one twice.
+#[test]
+fn a_legacy_product_of_a_value_with_itself_leaves_out_its_tests() {
+    // (the two tests are one comparison and no or where the factors are one
+    // value: what is left out is that comparison and the select after it)
+    let mut body = Vec::new();
+    body.extend(vop3(V_MUL_F32, 5, v(1), v(2), 0)); // v5 = x * y
+    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(5), 0)); // v0 = legacy(v5, v5)
+    let (none, all) = agree("mul_legacy(v, v)", &body, 2, SELF);
+    assert!(
+        count(&all, "total") + 2 <= count(&none, "total") && count(&all, "select") < count(&none, "select"),
+        "mul_legacy(v, v): the tests are gone"
+    );
+    let mut body = Vec::new();
+    body.extend(vop3(V_MUL_F32, 5, v(1), v(2), 0)); // v5 = x * y
+    body.extend(vop3(V_MUL_F32, 6, v(1), v(2), 0)); // v6 = x * y
+    body.extend(vop3(V_MUL_LEGACY_F32, 0, v(5), v(6), 0)); // v0 = legacy(v5, v6)
+    agree("mul_legacy(v, w)", &body, 2, 0);
+    // A legacy product by a constant is another instruction: no rewrite.
+    let body = vop3(V_MUL_LEGACY_F32, 0, v(1), MINUS_ONE, 0);
+    agree("mul_legacy(x, -1.0)", &body, 1, 0);
 }
 
 /// A run of the instructions of a shader's colour math, as the programs

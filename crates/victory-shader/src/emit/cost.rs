@@ -9,6 +9,7 @@
 //! |--------|---------|
 //! | `VICTORY_MINMAX_NONZERO` | the test for two zeros in a maximum or minimum is left out where one operand is a constant that is not zero |
 //! | `VICTORY_MED3_CLAMP` | the median of a value and two constants is a clamp |
+//! | `VICTORY_MUL_SELF` | the two tests for a zero factor of a legacy product are left out where both factors are the same value |
 //!
 //! Rewrites that would leave out denormal flushes of values that cannot be
 //! denormals are not here: the float lowering does not flush denormals
@@ -21,16 +22,18 @@ use std::sync::OnceLock;
 pub(crate) enum Rewrite {
     MinMaxNonzero = 1,
     Med3Clamp = 2,
+    LegacyMulSelf = 4,
 }
 
 /// Every rewrite.
 #[cfg(test)]
-pub(crate) const ALL: u32 = 3;
+pub(crate) const ALL: u32 = 7;
 
 /// The switches, by rewrite.
-const SWITCHES: [(Rewrite, &str); 2] = [
+const SWITCHES: [(Rewrite, &str); 3] = [
     (Rewrite::MinMaxNonzero, "VICTORY_MINMAX_NONZERO"),
     (Rewrite::Med3Clamp, "VICTORY_MED3_CLAMP"),
+    (Rewrite::LegacyMulSelf, "VICTORY_MUL_SELF"),
 ];
 
 /// The rewrites on, as a set of [`Rewrite`] bits, by the environment.
