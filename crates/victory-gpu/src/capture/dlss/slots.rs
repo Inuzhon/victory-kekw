@@ -1,5 +1,6 @@
-//! A bounded CPU journal of relevant texture descriptors during a regional
-//! capture. The actual heap and index come from the draw and the GPU probe.
+//! A bounded CPU journal of relevant texture descriptors. Regional captures
+//! can correlate heap and index with a GPU probe. Standalone captures also
+//! watch the 256x256 BC7 placed views used by the face decoration bake.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -9,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB};
 
+const SETTING: &str = "VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY";
 const EVENT_LIMIT: u64 = 16_384;
 const QUEUE_LIMIT: usize = 1024;
 const MIP_COMPARE_BYTES_LIMIT: usize = 32 << 20;
@@ -54,6 +57,17 @@ impl Binding {
         matches(host.width, host.height)
             || matches(host.width.checked_shr(self.guest.mip).unwrap_or(0).max(1),
                 host.height.checked_shr(self.guest.mip).unwrap_or(0).max(1))
+    }
+
+    pub(crate) fn matches_journal(self) -> bool {
+        self.matches() || (only() && self.matches_face_bake())
+    }
+
+    fn matches_face_bake(self) -> bool {
+        let host = self.host;
+        host.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+            && (host.width, host.height) == (256, 256)
+            && matches!(DXGI_FORMAT(host.format), DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB)
     }
 
     fn write(self, out: &mut impl Write) -> io::Result<()> {
@@ -170,7 +184,12 @@ static END: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY"))
+    *ENABLED.get_or_init(|| crate::switch::on(SETTING))
+}
+
+pub(crate) fn only() -> bool {
+    static ONLY: OnceLock<bool> = OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os(SETTING).is_some_and(|value| value == "only"))
 }
 
 pub(super) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
@@ -330,5 +349,25 @@ mod tests {
         binding.host.width = 1;
         binding.host.height = 1;
         assert!(!binding.matches());
+    }
+
+    #[test]
+    fn matches_the_face_bake_shape_and_bc7_format() {
+        let mut binding = Binding {
+            key: 1,
+            kind: "real",
+            guest: GuestView::default(),
+            host: HostView {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, width: 256, height: 256,
+                format: DXGI_FORMAT_BC7_UNORM_SRGB.0, ..HostView::default()
+            },
+        };
+        assert!(binding.matches_face_bake());
+        assert!(!binding.matches());
+        binding.host.format = 0;
+        assert!(!binding.matches_face_bake());
+        binding.host.format = DXGI_FORMAT_BC7_UNORM.0;
+        binding.host.width = 128;
+        assert!(!binding.matches_face_bake());
     }
 }

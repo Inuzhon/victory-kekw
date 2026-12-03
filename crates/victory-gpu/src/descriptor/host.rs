@@ -543,7 +543,7 @@ impl HostHeap {
         let kept_visible = matches!(reason, "mirror_keep_visible_mips"
             | "show_ahead_keep_visible_mips" | "show_after_keep_visible_mips"
             | "show_ahead_reuse_visible_mips" | "show_after_reuse_visible_mips");
-        if !(old.matches() || new.matches())
+        if !(old.matches_journal() || new.matches_journal())
             || (!kept_visible && old.key == new.key && old.host.resource == new.host.resource && old.kind == new.kind)
         {
             return;
@@ -6257,6 +6257,7 @@ impl HostHeap {
             let old_mip_resource = if later && waiting.is_none()
                 && before.is_some_and(|old| old.kind == "real" && old.matches()
                     && old.guest.format == DXGI_FORMAT_BC7_UNORM_SRGB.0 && old.guest.address != 0)
+                && !slot_history::only()
             {
                 self.kept_in(index)
             } else {
