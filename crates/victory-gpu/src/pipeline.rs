@@ -273,12 +273,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     let writes = stores || programs.iter().any(writes);
     let used = programs
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
+        .find(|p| p.stage == host.stage)
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
