@@ -551,6 +551,7 @@ impl HostHeap {
         let guest = if guest_key == new.key { new.guest } else { slot_guest_view(guest_key) };
         let (started, finished) = crate::host::submissions();
         let ms = crate::host::now_ms();
+        let new_upload = new_upload_facts(new.key, &new.guest, after, finished);
         let mip_compare = if reason == "mirror_wait_table" && new.kind == "neutral" {
             old_mip_resource.and_then(|held| compare_moved_mips(old.key, guest_key, held, near_present))
         } else {
@@ -558,9 +559,40 @@ impl HostHeap {
         };
         slot_history::record(slot_history::Event {
             heap_id: self.id, slot: index, handle, near_present, ms,
-            started, finished, after, reason, guest_key, guest, old, new, mip_compare,
+            started, finished, after, reason, guest_key, guest, old, new, mip_compare, new_upload,
         });
     }
+}
+
+/// What the host copy behind the binding a slot was just given held at that
+/// moment: which copy it is and from which title level it starts, which
+/// level its last submitted upload began at, whether that covers the levels
+/// the view samples, and whether the submission a flip waited for had
+/// finished. `None` where the new binding is not a view of memory the host
+/// copied (the neutral texture, a null descriptor, a buffer).
+///
+/// Why: a frame that turns white is not the gray stand-in (that one is
+/// 1x1 RGBA 0x80), so the question is what a slot was handed instead and
+/// whether the levels it samples had been submitted at all. `holds` records
+/// staging bytes and can be set before the GPU copy completes, so this
+/// says what was submitted, never what had landed.
+#[cfg(feature = "diagnostics")]
+fn new_upload_facts(
+    key: u64, guest: &slot_history::GuestView, after: u64, finished: u64,
+) -> Option<slot_history::NewUpload> {
+    let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten()?;
+    let View::Placed(false, resource, words) = view else { return None };
+    let address = u64::from(words[10]) | u64::from(words[11]) << 32;
+    let copy = crate::resource::try_placed_copy(address, &resource)?;
+    let held = *copy.holds.try_lock().ok()?;
+    let held_from = held.map(|(first, _)| first);
+    Some(slot_history::NewUpload {
+        copy_serial: copy.serial,
+        copy_base: copy.base,
+        held_from,
+        visible_covered: held_from.map(|first| slot_history::covers_visible(copy.base, first, guest.mip)),
+        ready: after == 0 || after <= finished,
+    })
 }
 
 /// The kinds of texture a gray stand-in is made for, in the place of one

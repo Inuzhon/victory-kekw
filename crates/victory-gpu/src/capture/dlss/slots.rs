@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB};
 
 const SETTING: &str = "VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY";
+const ALL_SETTING: &str = "VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY_ALL";
 const EVENT_LIMIT: u64 = 16_384;
 const QUEUE_LIMIT: usize = 1024;
 const MIP_COMPARE_BYTES_LIMIT: usize = 32 << 20;
@@ -60,7 +61,15 @@ impl Binding {
     }
 
     pub(crate) fn matches_journal(self) -> bool {
-        self.matches() || (only() && self.matches_face_bake())
+        self.matches() || (only() && self.matches_face_bake()) || (all() && self.matches_texture())
+    }
+
+    /// Any two-dimensional texture with a level, whatever its size: what
+    /// [`all`] records in place of the known shapes. A null descriptor and
+    /// a buffer have no level and stay out.
+    fn matches_texture(self) -> bool {
+        let host = self.host;
+        host.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 && host.levels >= 1
     }
 
     fn matches_face_bake(self) -> bool {
@@ -140,6 +149,7 @@ pub(crate) struct Event {
     pub(crate) old: Binding,
     pub(crate) new: Binding,
     pub(crate) mip_compare: Option<MipComparison>,
+    pub(crate) new_upload: Option<NewUpload>,
 }
 
 impl Event {
@@ -156,6 +166,10 @@ impl Event {
         if let Some(compare) = &self.mip_compare {
             write!(out, ",\"mip_compare\":")?;
             compare.write(out)?;
+        }
+        if let Some(upload) = &self.new_upload {
+            write!(out, ",\"new_upload\":")?;
+            upload.write(out)?;
         }
         writeln!(out, "}}")
     }
@@ -190,6 +204,56 @@ pub(super) fn enabled() -> bool {
 pub(crate) fn only() -> bool {
     static ONLY: OnceLock<bool> = OnceLock::new();
     *ONLY.get_or_init(|| std::env::var_os(SETTING).is_some_and(|value| value == "only"))
+}
+
+/// Whether the journal also records publications of bindings that are none
+/// of the known skin or face-bake shapes
+/// (`VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY_ALL=1`). The shape filter
+/// exists to keep a regional capture inside its event budget; a frame that
+/// turns white can be a slot that was handed something else entirely (a
+/// 1x1 title texture, another shape), which that filter would not record.
+/// The budget is the same, so keep the window short and read the loss
+/// counters before concluding that an absent event means no substitution.
+pub(crate) fn all() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| std::env::var_os(ALL_SETTING).is_some_and(|value| value == "1"))
+}
+
+/// Whether what a host copy was filled with last covers the levels a view
+/// samples: the copy's level 0 is title level `base`, its last submitted
+/// upload began at title level `held_from`, and the view's most detailed
+/// level is `first_mip`.
+pub(crate) fn covers_visible(base: u32, held_from: u32, first_mip: u32) -> bool {
+    base <= first_mip && held_from <= first_mip
+}
+
+/// What the host copy behind a new binding held when its slot was
+/// published: which copy it was and from which title level it starts,
+/// which level its last submitted upload began at, whether that covers the
+/// levels the view samples, and whether the submission a flip waited for
+/// had finished. `holds` records staging bytes and can be set before the
+/// GPU copy completes (see `descriptor::host`), so this says what was
+/// submitted, never what had landed.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NewUpload {
+    pub(crate) copy_serial: u64,
+    pub(crate) copy_base: u32,
+    pub(crate) held_from: Option<u32>,
+    pub(crate) visible_covered: Option<bool>,
+    pub(crate) ready: bool,
+}
+
+impl NewUpload {
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        fn json(value: Option<impl std::fmt::Display>) -> String {
+            value.map_or_else(|| "null".into(), |value| value.to_string())
+        }
+        write!(
+            out,
+            "{{\"copy_serial\":{},\"copy_base\":{},\"held_from\":{},\"visible_covered\":{},\"ready\":{}}}",
+            self.copy_serial, self.copy_base, json(self.held_from), json(self.visible_covered), self.ready
+        )
+    }
 }
 
 pub(super) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
@@ -243,6 +307,27 @@ pub(crate) fn active() -> Option<u64> {
     }
     let present = crate::queue::presented().saturating_add(1);
     (present <= end).then_some(present)
+}
+
+/// Whether present `present` lies in the window a journal burst covers (its
+/// first present through the one after its last). `VICTORY_CAPTURE` saves
+/// the picture of every such present when asked to
+/// (`VICTORY_CAPTURE_SLOT_HISTORY_FRAMES=1`), so that the frame a journal
+/// event belongs to can be looked at with its two neighbours.
+pub(crate) fn covers(present: u64) -> bool {
+    if END.load(Acquire) == 0 {
+        return false;
+    }
+    let Ok(slot) = RECORDING.try_lock() else { return false };
+    slot.as_ref().is_some_and(|record| (record.first..=record.end).contains(&present))
+}
+
+/// Whether [`covers`] decides which pictures are saved
+/// (`VICTORY_CAPTURE_SLOT_HISTORY_FRAMES=1`). Off: only the frames
+/// [`crate::capture::wanted`] lists, as before.
+pub(crate) fn frames() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_SLOT_HISTORY_FRAMES").is_some_and(|value| value == "1"))
 }
 
 pub(crate) fn reserve_mip_comparison(present: u64, prefix_bytes: usize) -> bool {
@@ -369,5 +454,65 @@ mod tests {
         binding.host.format = DXGI_FORMAT_BC7_UNORM.0;
         binding.host.width = 128;
         assert!(!binding.matches_face_bake());
+    }
+
+    #[test]
+    fn matches_any_two_dimensional_texture_with_a_level() {
+        let mut binding = Binding {
+            key: 1,
+            kind: "real",
+            guest: GuestView::default(),
+            host: HostView {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, width: 1, height: 1, levels: 1,
+                ..HostView::default()
+            },
+        };
+        assert!(binding.matches_texture(), "a 1x1 title texture is what a white frame may show");
+        binding.host.levels = 0;
+        assert!(!binding.matches_texture(), "a null descriptor has no level");
+        binding.host.levels = 8;
+        binding.host.dimension = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER.0;
+        assert!(!binding.matches_texture(), "a buffer is not a texture");
+    }
+
+    #[test]
+    fn covers_visible_needs_the_copy_base_and_the_last_upload() {
+        // The copy starts at level 2 and the view samples from level 2 on.
+        assert!(covers_visible(2, 2, 2));
+        // The copy holds from level 0 on: everything the view samples is in it.
+        assert!(covers_visible(0, 0, 2));
+        // The last upload began above the sampled range: the visible levels
+        // were not part of what was submitted.
+        assert!(!covers_visible(0, 3, 2));
+        // The copy itself starts above the sampled range.
+        assert!(!covers_visible(3, 3, 2));
+    }
+
+    #[test]
+    fn an_event_writes_the_new_upload_facts() {
+        let binding = Binding {
+            key: 7,
+            kind: "real",
+            guest: GuestView { mip: 2, levels: 6, ..GuestView::default() },
+            host: HostView {
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, width: 512, height: 1024, levels: 8,
+                ..HostView::default()
+            },
+        };
+        let event = Event {
+            heap_id: 1, slot: 0x8300, handle: 11, near_present: 28305, ms: 42, started: 100, finished: 98,
+            after: 99, reason: "late_flip", guest_key: 7, guest: binding.guest, old: binding, new: binding,
+            mip_compare: None,
+            new_upload: Some(NewUpload {
+                copy_serial: 12, copy_base: 2, held_from: Some(3), visible_covered: Some(false), ready: true,
+            }),
+        };
+        let mut out = Vec::new();
+        event.write(&mut out, 1).expect("a journal line");
+        let line = String::from_utf8(out).expect("utf-8");
+        assert!(
+            line.contains("\"new_upload\":{\"copy_serial\":12,\"copy_base\":2,\"held_from\":3,\"visible_covered\":false,\"ready\":true}"),
+            "{line}"
+        );
     }
 }

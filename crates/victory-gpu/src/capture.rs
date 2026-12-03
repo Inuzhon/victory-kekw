@@ -286,7 +286,10 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    n.is_power_of_two() || listed(n) || before_world || in_world || asked(folder, n)
+    // Every present of a slot-history window, so that the frame an event
+    // belongs to can be compared with the two around it.
+    let in_journal = dlss::slots::frames() && dlss::slots::covers(n);
+    n.is_power_of_two() || listed(n) || before_world || in_world || asked(folder, n) || in_journal
 }
 
 /// A file named `now` in the capture folder asks for the next frame (and
