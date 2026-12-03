@@ -84,6 +84,8 @@ mod bitcode;
 #[cfg(test)]
 mod census_tests;
 #[cfg(test)]
+mod gs_probe_tests;
+#[cfg(test)]
 mod folded_join_tests;
 mod container;
 mod cost;
@@ -688,9 +690,45 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Prints what a container holds for a guest geometry shader; a probe used
+/// while the GS stage is ported, not part of the translator.
+#[cfg(test)]
+pub fn diagnose_gs_container(container: &[u8]) -> Result<(), ShaderError> {
+    let c = Container::parse(container)?;
+    for four in [FourCC::ISG1, FourCC::OSG1, FourCC::PSG1] {
+        if let Some(part) = c.part(four) {
+            println!("{four:?}: {:#?}", signature(part.data)?);
+        }
+    }
+    let dxil = c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL"))?;
+    for n in crate::native_programs(dxil.data)? {
+        println!(
+            "program {:?} wave64 {} vgprs {} layout {} used {} io {:?}",
+            n.stage,
+            n.wave64,
+            n.vgprs,
+            n.layout.len(),
+            n.used.len(),
+            n.io
+        );
+        if n.stage != HwStage::Gs {
+            continue;
+        }
+        let p = crate::spill::build(&n)?;
+        println!("{p:#?}");
+        let st = structure::structure(&p);
+        println!("structure {:?}", st.is_ok());
+        if let Ok(st) = &st {
+            println!("{st:#?}");
+        }
+        let res = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
+        println!("resources {res:?}");
+    }
+    Ok(())
+}
+
 mod mesh_link;
-pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
-mod water_tile_append;
+pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
