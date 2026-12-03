@@ -203,9 +203,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let prompt_patch = prompt_patch::for_file(&kept, &file);
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone() };
+    let file = File { files, path, name: kept.clone(), prompt_patch };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -414,8 +415,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+mod prompt_patch;
+pub use prompt_patch::install as install_playstation_prompts;
+
 struct File {
     files: Files,
+    prompt_patch: Option<&'static prompt_patch::Patch>,
     /// The path the title opened it by, for what is said of a request of
     /// it that fails ([`source_path`]).
     name: String,
@@ -2823,7 +2828,8 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         return Ok(());
     }
     // SAFETY: the queued request holds a reference to this file object.
-    let files = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let files = &file.files;
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let len = out.slice().len();
@@ -2848,6 +2854,9 @@ fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HR
         tries += 1;
         victory_gpu::kernel_will_write(out.slice().as_ptr() as usize + done, len - done);
     };
+    if result.is_ok() && let Some(patch) = file.prompt_patch {
+        patch.apply(request.offset, out.slice());
+    }
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
 }
@@ -3187,7 +3196,7 @@ mod tests {
         for sentinel in [11, 22, 33, 44] {
             let mut out = [sentinel; 8];
             let r = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, 0, packed.len());
-            execute(&r).unwrap();
+            execute(&r, || ()).unwrap();
             assert_eq!(&out[..3], b"abc");
             assert_eq!(&out[3..], &[sentinel; 5]);
         }

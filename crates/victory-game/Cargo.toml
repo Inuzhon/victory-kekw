@@ -12,6 +12,7 @@ memchr.workspace = true
 victory-core.workspace = true
 victory-formats.workspace = true
 zlib-rs.workspace = true
+zopfli.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 thiserror.workspace = true

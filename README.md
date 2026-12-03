@@ -55,10 +55,11 @@
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
-Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
-by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
-Animated hold prompts keep their original icons. A custom mouse-and-keyboard
-bindings file keeps the gamepad pictures.
+Gamepad prompts are selected at launch. A PlayStation pad read directly gets
+PlayStation symbols, and XInput gets the Xbox set. Set
+`VICTORY_PROMPTS=playstation` or `VICTORY_PROMPTS=xbox` to choose the artwork
+in gamepad mode. Keyboard modes still use their own prompt renderer, with the
+original icons for animated holds and for a legacy custom bindings file.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's

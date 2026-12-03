@@ -4,6 +4,7 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod prompts;
+pub mod prompt_glyphs;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.

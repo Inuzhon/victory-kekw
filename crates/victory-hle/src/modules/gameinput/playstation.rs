@@ -253,7 +253,7 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads, ready_at_start, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -316,7 +316,7 @@ pub(super) fn slots(
 mod host {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -401,6 +401,22 @@ mod host {
             .iter()
             .filter_map(|pad| Some((pad.id, pad.state?)))
             .collect()
+    }
+
+    /// The prompt movie is loaded at startup, before the first gameplay poll.
+    /// Give an actual Sony device a moment for its first HID report.
+    pub(in super::super) fn ready_at_start() -> bool {
+        if !hid_paths().iter().any(|path| String::from_utf16_lossy(path).to_ascii_lowercase().contains("054c")) {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while pads().is_empty() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at

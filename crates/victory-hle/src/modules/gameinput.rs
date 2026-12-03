@@ -1140,6 +1140,20 @@ pub(crate) fn pads_only() -> bool {
 pub fn key_prompts() -> bool {
     !pads_only_for(controls(), mnk_on())
 }
+
+/// Pick the artwork for the pad the title gets first at startup.
+#[cfg(windows)]
+pub fn prefers_playstation_prompts() -> bool {
+    match controls() {
+        Controls::DualSense => true,
+        Controls::Keyboard => false,
+        Controls::Auto | Controls::Gamepad => {
+            playstation::mode() != playstation::Mode::Off
+                && !host::gameplay_xinput_present()
+                && playstation::ready_at_start()
+        }
+    }
+}
 #[cfg(not(windows))]
 pub fn key_prompts() -> bool {
     false
@@ -3685,6 +3699,15 @@ mod host {
             self.empty_until[slot] = None;
             Some(convert(&state.Gamepad))
         }
+    }
+
+    pub(super) fn gameplay_xinput_present() -> bool {
+        let route = XInputRoute::for_poll(false, super::native_mouse_enabled(), super::mnk::enabled());
+        if route != XInputRoute::Gameplay {
+            return false;
+        }
+        let mut host = Host::default();
+        (0..PADS).any(|slot| host.xinput(slot).is_some())
     }
 
     impl Source for Host {

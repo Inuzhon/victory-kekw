@@ -697,14 +697,12 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
-    // Prompts follow the settings only, nothing is detected: keyboard keys
-    // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
-    // Xbox pictures otherwise. (Keys used to be drawn unless
-    // VICTORY_PROMPTS said otherwise, so players on a pad saw keys.)
-    if execute && keyboard_selected() {
-        show_keys_in_prompts(&image, build);
-    } else if execute {
-        println!("prompts        gamepad pictures: CONTROLS is not KEYBOARD and MOUSE AND KEYBOARD is off");
+    if execute {
+        if victory_hle::modules::gameinput::key_prompts() {
+            show_keys_in_prompts(&image, build);
+        } else {
+            show_gamepad_prompts(exe, build);
+        }
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -840,29 +838,32 @@ pub fn run(
     Ok(())
 }
 
-/// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD
-/// (`VICTORY_CONTROLS=keyboard`) or MOUSE AND KEYBOARD is on (`VICTORY_MNK=1`).
-fn keyboard_selected() -> bool {
-    keyboard_selected_by(std::env::var("VICTORY_CONTROLS").ok().as_deref(), std::env::var("VICTORY_MNK").ok().as_deref())
-}
+#[cfg(windows)]
+fn show_gamepad_prompts(exe: &Path, build: Option<&victory_game::KnownBuild>) {
+    use victory_hle::modules::{dstorage, gameinput};
 
-fn keyboard_selected_by(controls: Option<&str>, mnk: Option<&str>) -> bool {
-    controls.is_some_and(|c| c.eq_ignore_ascii_case("keyboard")) || mnk == Some("1")
-}
-
-#[cfg(test)]
-mod prompt_choice_tests {
-    use super::keyboard_selected_by;
-
-    /// Keys only when keyboard is selected; a pad setting or nothing set gives the Xbox pictures.
-    #[test]
-    fn keys_only_when_keyboard_is_selected() {
-        assert!(keyboard_selected_by(Some("keyboard"), None));
-        assert!(keyboard_selected_by(None, Some("1")));
-        assert!(keyboard_selected_by(Some("gamepad"), Some("1")));
-        assert!(!keyboard_selected_by(None, None));
-        assert!(!keyboard_selected_by(Some("gamepad"), None));
-        assert!(!keyboard_selected_by(Some("dualsense"), Some("0")));
+    let style = std::env::var("VICTORY_PROMPTS").unwrap_or_default();
+    let playstation = match style.trim().to_ascii_lowercase().as_str() {
+        "playstation" => true,
+        "gamepad" | "xbox" => false,
+        _ => gameinput::prefers_playstation_prompts(),
+    };
+    if !playstation || build.is_none() {
+        println!("prompts        Xbox buttons");
+        return;
+    }
+    let archive = exe.with_file_name("data.rpf");
+    let start = std::time::Instant::now();
+    match victory_game::prompt_glyphs::archive_patch(&archive) {
+        Ok(Some(patch)) => {
+            if dstorage::install_playstation_prompts(patch.offset, &patch.original, patch.replacement) {
+                println!("prompts        PlayStation buttons prepared in {:.2}s", start.elapsed().as_secs_f64());
+            } else {
+                println!("prompts        Xbox buttons: invalid PlayStation replacement range");
+            }
+        }
+        Ok(None) => println!("prompts        Xbox buttons: PlayStation prompt movie not found"),
+        Err(error) => println!("prompts        Xbox buttons: could not prepare PlayStation prompts ({error})"),
     }
 }
 
