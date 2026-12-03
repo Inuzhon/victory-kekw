@@ -59,7 +59,7 @@ static REQUESTS: RequestedFrames = RequestedFrames {
 };
 
 pub(crate) fn poll_request(presented: u64) {
-    dlss::poll_third_region(presented);
+    dlss::poll_capture_window(presented);
     static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let marker = MARKER.get_or_init(|| {
         if crate::switch::on("VICTORY_CAPTURE_ON_REQUEST") {

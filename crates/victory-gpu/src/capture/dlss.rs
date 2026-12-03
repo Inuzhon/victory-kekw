@@ -24,6 +24,8 @@
 //! bracket in a region. The default is 3.
 //! `VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY=1` also saves the bound view
 //! heap's ID and a bounded journal of title texture-slot changes.
+//! Use `VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY=only` to open a bounded
+//! journal at the next title Present without any DLSS or G-buffer readbacks.
 //! `VICTORY_DIAG_EARLY_SKIN_DEPTH_ALWAYS=1` uses the depth-ALWAYS PSO for
 //! that captured call when it normally uses GREATER_EQUAL.
 
@@ -58,8 +60,8 @@ const EARLY_RT1_LIMIT: usize = 24;
 const THIRD_DRAW_LIMIT: usize = 12;
 const THIRD_DRAW_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 const THIRD_REGION_BYTES_LIMIT: u64 = 256 * 1024 * 1024;
-const THIRD_REGION_FRAMES: usize = 600;
-const THIRD_REGION_MAX_FRAMES: usize = 1800;
+const THIRD_CAPTURE_FRAMES: usize = 600;
+const THIRD_CAPTURE_MAX_FRAMES: usize = 1800;
 const SHADER_READ: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
@@ -67,6 +69,14 @@ const SHADER_READ: D3D12_RESOURCE_STATES =
 struct ThirdRegion {
     bounds: [u32; 4],
     frames: usize,
+}
+
+fn requested_frames(frames: Option<&str>) -> Option<usize> {
+    let frames = match frames {
+        Some(frames) => frames.trim().parse::<usize>().ok()?,
+        None => THIRD_CAPTURE_FRAMES,
+    };
+    (frames != 0).then_some(frames.min(THIRD_CAPTURE_MAX_FRAMES))
 }
 
 impl ThirdRegion {
@@ -77,12 +87,8 @@ impl ThirdRegion {
         if coordinates.next().is_some() || x0 >= x1 || y0 >= y1 || x1 > 3840 || y1 > 2160 {
             return None;
         }
-        let requested = match frames {
-            Some(frames) => frames.trim().parse::<usize>().ok()?,
-            None => THIRD_REGION_FRAMES,
-        };
         let budget_frames = (THIRD_REGION_BYTES_LIMIT / third_region_bytes(x1 - x0, y1 - y0, arguments)) as usize;
-        let frames = requested.min(THIRD_REGION_MAX_FRAMES).min(budget_frames);
+        let frames = requested_frames(frames)?.min(budget_frames);
         (frames != 0).then_some(Self { bounds: [x0, y0, x1, y1], frames })
     }
 
@@ -95,23 +101,36 @@ impl ThirdRegion {
 enum Mode {
     Full,
     Region(ThirdRegion),
-    InvalidRegion,
+    SlotsOnly(usize),
+    Invalid,
 }
 
 impl Mode {
     fn from_env() -> Self {
         static MODE: OnceLock<Mode> = OnceLock::new();
         *MODE.get_or_init(|| {
-            let Some(region) = std::env::var_os("VICTORY_DLSS_CAPTURE_THIRD_REGION") else { return Self::Full };
+            let region = std::env::var_os("VICTORY_DLSS_CAPTURE_THIRD_REGION");
+            let slots_only = slots::only();
+            if !slots_only && region.is_none() {
+                return Self::Full;
+            }
             let frames = std::env::var_os("VICTORY_DLSS_CAPTURE_THIRD_FRAMES");
-            let parsed = region.to_str().and_then(|region| {
-                ThirdRegion::parse(region, frames.as_deref().map(|value| value.to_str().unwrap_or_default()), third_args_enabled())
+            let frames = frames.as_deref().map(|value| value.to_str().unwrap_or_default());
+            if slots_only {
+                if let Some(frames) = requested_frames(frames) {
+                    return Self::SlotsOnly(frames);
+                }
+                tracing::warn!("G-buffer slot history: expected a positive frame count");
+                return Self::Invalid;
+            }
+            let parsed = region.as_deref().and_then(|region| region.to_str()).and_then(|region| {
+                ThirdRegion::parse(region, frames, third_args_enabled())
             });
             if let Some(region) = parsed {
                 return Self::Region(region);
             }
             tracing::warn!("G-buffer third draw region: expected x0,y0,x1,y1 and a positive frame count");
-            Self::InvalidRegion
+            Self::Invalid
         })
     }
 }
@@ -209,25 +228,30 @@ impl Selection {
     }
 }
 
-pub(super) fn poll_third_region(presented: u64) {
+pub(super) fn poll_capture_window(presented: u64) {
     slots::close_after(presented);
-    let Mode::Region(region) = Mode::from_env() else { return };
-    if !third_draw_enabled() {
-        return;
-    }
+    let (frames, region) = match Mode::from_env() {
+        Mode::Region(region) if third_draw_enabled() => (region.frames, Some(region.bounds)),
+        Mode::SlotsOnly(frames) => (frames, None),
+        _ => return,
+    };
     let Some(folder) = folder() else { return };
     let mut selection = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
     if selection.third_windows.last().is_some_and(|&[_, last]| presented < last) || !selection.requested(folder) {
         return;
     }
     let first_present = presented.saturating_add(1);
-    let last_present = presented.saturating_add(region.frames as u64);
+    let last_present = presented.saturating_add(frames as u64);
     selection.third_windows.push([first_present, last_present]);
     slots::begin(folder, selection.bursts, first_present, last_present);
-    tracing::info!(
-        burst = selection.bursts, frames = region.frames, first_present, last_present, region = ?region.bounds,
-        bytes_limit = THIRD_REGION_BYTES_LIMIT, "G-buffer third draw region: burst requested"
-    );
+    if let Some(region) = region {
+        tracing::info!(
+            burst = selection.bursts, frames, first_present, last_present, region = ?region,
+            bytes_limit = THIRD_REGION_BYTES_LIMIT, "G-buffer third draw region: burst requested"
+        );
+    } else {
+        tracing::info!(burst = selection.bursts, frames, first_present, last_present, "G-buffer slot history: burst requested");
+    }
 }
 
 pub(crate) fn claim() -> bool {
@@ -285,7 +309,7 @@ pub(crate) fn gbuffer_enabled() -> bool {
     *ENABLED.get_or_init(|| folder().is_some() && match Mode::from_env() {
         Mode::Full => crate::switch::on("VICTORY_DLSS_CAPTURE_GBUFFER"),
         Mode::Region(_) => true, // Keep submission ordering for the regional readbacks.
-        Mode::InvalidRegion => false,
+        Mode::SlotsOnly(_) | Mode::Invalid => false,
     })
 }
 
@@ -847,7 +871,7 @@ pub(crate) fn copy_before_third_draw(
     let source = [rt0.Width as u32, rt0.Height];
     let region = match Mode::from_env() {
         Mode::Full => None,
-        Mode::InvalidRegion => return None,
+        Mode::SlotsOnly(_) | Mode::Invalid => return None,
         Mode::Region(region) => {
             if !region.fits(source) {
                 static WARNED: OnceLock<()> = OnceLock::new();
@@ -1361,9 +1385,10 @@ impl Submission {
 
 pub(crate) fn present_boundary(frame: u64, last_submission: u64, queue: usize) {
     let until = PRESENT_LOG_UNTIL.load(Relaxed);
-    let region_boundary = matches!(Mode::from_env(), Mode::Region(_)) && SELECTION.lock().unwrap_or_else(|e| e.into_inner())
+    let window_boundary = matches!(Mode::from_env(), Mode::Region(_) | Mode::SlotsOnly(_))
+        && SELECTION.lock().unwrap_or_else(|e| e.into_inner())
         .third_windows.iter().any(|&[first, last]| (first.saturating_sub(1)..=last).contains(&frame));
-    if region_boundary || (until != 0 && frame <= until) {
+    if window_boundary || (until != 0 && frame <= until) {
         tracing::info!(frame, last_submission, queue = format_args!("{queue:#x}"), "DLSS capture: host present boundary");
     }
 }
@@ -1761,6 +1786,15 @@ mod tests {
         assert!(ThirdRegion::parse("160,140,160,260", None, false).is_none());
         assert!(ThirdRegion::parse("160,140,240,260,261", None, false).is_none());
         assert!(ThirdRegion::parse("160,140,240,260", Some("0"), false).is_none());
+    }
+
+    #[test]
+    fn slot_history_window_accepts_only_positive_bounded_frame_counts() {
+        assert_eq!(requested_frames(None), Some(600));
+        assert_eq!(requested_frames(Some(" 900 ")), Some(900));
+        assert_eq!(requested_frames(Some("3600")), Some(1800));
+        assert_eq!(requested_frames(Some("0")), None);
+        assert_eq!(requested_frames(Some("invalid")), None);
     }
 
     #[test]
