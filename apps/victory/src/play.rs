@@ -77,7 +77,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
-    // Shader writes into big write-combined copies stay on the card
+    // Keep shader writes in large write-combined copies on the card. Smaller
+    // results can be consumed through another view, including face skinning.
     ("VICTORY_WC_NO_BACK", "1"),
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
@@ -119,9 +120,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Keep face geometry relocation. The heat-haze pass can smear the picture.
+    ("VICTORY_LEAVE_OUT", "731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -148,11 +148,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // Shader writes copied back only in these memory classes (#3838): copy-back
     // 12.9 -> 10 ms, +1 fps here, confirmed on a 5070 Ti, 5090 and 4080 SUPER.
     // Not used with hardware ray tracing (DXR lighting swapped every frame).
-    // MIN_BYTES 1024: smaller write-combined results (exposure) still come back.
     ("VICTORY_UNIFIED_BACK", "wc,coherent,cpu-only,unknown"),
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_WC_NO_BACK_PC", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -1569,6 +1567,19 @@ mod tests {
             more: Vec::new(),
             preload: false,
         }
+    }
+
+    #[test]
+    fn play_keeps_face_relocation_and_copies_back_small_shader_results() {
+        let (defaults, _) = settings(&options(), &[], Some(Path::new("x")));
+        assert_eq!(defaults["VICTORY_LEAVE_OUT"], "731a39171b568298");
+        assert_eq!(defaults["VICTORY_WC_NO_BACK_MIN_KB"], "1024");
+        assert!(!defaults.contains_key("VICTORY_WC_NO_BACK_MIN_BYTES"));
+
+        let mut explicit = options();
+        explicit.more.push("VICTORY_WC_NO_BACK_MIN_BYTES=131072".to_owned());
+        let (overridden, _) = settings(&explicit, &[], Some(Path::new("x")));
+        assert_eq!(overridden["VICTORY_WC_NO_BACK_MIN_BYTES"], "131072");
     }
 
     /// The clearing takes every `VICTORY_...` variable however it is
