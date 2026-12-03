@@ -1642,6 +1642,8 @@ mod tests {
             Plain::COPY_RESOURCE_X as u64,
             Plain::COPY_MEMORY as u64,
             Plain::RESOLVE as u64,
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
             Plain::RESOLVE_QUERIES as u64,
             Plain::EXECUTE_INDIRECT as u64,
             Plain::WRITE32 as u64,
