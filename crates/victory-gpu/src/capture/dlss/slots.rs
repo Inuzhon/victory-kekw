@@ -1,0 +1,334 @@
+//! A bounded CPU journal of relevant texture descriptors during a regional
+//! capture. The actual heap and index come from the draw and the GPU probe.
+
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+const EVENT_LIMIT: u64 = 16_384;
+const QUEUE_LIMIT: usize = 1024;
+const MIP_COMPARE_BYTES_LIMIT: usize = 32 << 20;
+const FLUSH: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GuestView {
+    pub(crate) object: u64,
+    pub(crate) address: u64,
+    pub(crate) dimension: i32,
+    pub(crate) format: i32,
+    pub(crate) mip: u32,
+    pub(crate) levels: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HostView {
+    pub(crate) resource: u64,
+    pub(crate) dimension: i32,
+    pub(crate) width: u64,
+    pub(crate) height: u32,
+    pub(crate) format: i32,
+    pub(crate) layers: u16,
+    pub(crate) levels: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Binding {
+    pub(crate) key: u64,
+    pub(crate) kind: &'static str,
+    pub(crate) guest: GuestView,
+    pub(crate) host: HostView,
+}
+
+impl Binding {
+    pub(crate) fn matches(self) -> bool {
+        let host = self.host;
+        if host.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 {
+            return false;
+        }
+        let matches = |width, height| matches!((width, height), (128, 256) | (256, 512));
+        matches(host.width, host.height)
+            || matches(host.width.checked_shr(self.guest.mip).unwrap_or(0).max(1),
+                host.height.checked_shr(self.guest.mip).unwrap_or(0).max(1))
+    }
+
+    fn write(self, out: &mut impl Write) -> io::Result<()> {
+        let h = self.host;
+        write!(out, "{{\"key\":{},\"kind\":\"{}\",\"resource\":{},\"resource_dimension\":{},\"width\":{},\"height\":{},\"format\":{},\"layers\":{},\"levels\":{},\"view\":",
+            self.key, self.kind, h.resource, h.dimension, h.width, h.height, h.format, h.layers, h.levels)?;
+        write_guest(out, self.guest)?;
+        write!(out, "}}")
+    }
+}
+
+fn write_guest(out: &mut impl Write, view: GuestView) -> io::Result<()> {
+    write!(out, "{{\"object\":{},\"address\":{},\"dimension\":{},\"format\":{},\"mip\":{},\"levels\":{}}}",
+        view.object, view.address, view.dimension, view.format, view.mip, view.levels)
+}
+
+/// An exact comparison of the readable guest snapshots, with the old host
+/// copy's upload hash recorded separately as an unverified hint.
+pub(crate) struct MipComparison {
+    pub(crate) first_mip: u32,
+    pub(crate) levels: u32,
+    pub(crate) layout_from: u32,
+    pub(crate) prefix_bytes: usize,
+    pub(crate) visible_bytes: usize,
+    pub(crate) old_read_bytes: Option<usize>,
+    pub(crate) new_read_bytes: Option<usize>,
+    pub(crate) prefix_equal: Option<bool>,
+    pub(crate) visible_equal: Option<bool>,
+    pub(crate) old_kept_matches: Option<bool>,
+    pub(crate) old_host_serial: Option<u64>,
+    pub(crate) old_host_base: Option<u32>,
+    pub(crate) held_from: Option<u32>,
+    pub(crate) held_prefix_bytes: Option<u64>,
+    pub(crate) held_hash_status: &'static str,
+    pub(crate) held_hash_matches_new: Option<bool>,
+}
+
+impl MipComparison {
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        fn json(value: Option<impl std::fmt::Display>) -> String {
+            value.map_or_else(|| "null".into(), |value| value.to_string())
+        }
+        write!(out, concat!(
+            "{{\"first_mip\":{},\"levels\":{},\"layout_from\":{},\"prefix_bytes\":{},\"visible_bytes\":{},",
+            "\"old_read_bytes\":{},\"new_read_bytes\":{},\"old_full_read\":{},\"new_full_read\":{},",
+            "\"prefix_equal\":{},\"visible_equal\":{},\"old_kept_matches\":{},\"old_host_serial\":{},\"old_host_base\":{},",
+            "\"held_from\":{},\"held_prefix_bytes\":{},\"held_hash_status\":\"{}\",\"held_hash_matches_new\":{}}}"
+        ),
+            self.first_mip, self.levels, self.layout_from, self.prefix_bytes, self.visible_bytes,
+            json(self.old_read_bytes), json(self.new_read_bytes),
+            self.old_read_bytes == Some(self.prefix_bytes), self.new_read_bytes == Some(self.prefix_bytes),
+            json(self.prefix_equal), json(self.visible_equal), json(self.old_kept_matches),
+            json(self.old_host_serial), json(self.old_host_base), json(self.held_from), json(self.held_prefix_bytes),
+            self.held_hash_status, json(self.held_hash_matches_new))
+    }
+}
+
+pub(crate) struct Event {
+    pub(crate) heap_id: u64,
+    pub(crate) slot: u32,
+    pub(crate) handle: u64,
+    pub(crate) near_present: u64,
+    pub(crate) ms: u64,
+    pub(crate) started: u64,
+    pub(crate) finished: u64,
+    pub(crate) after: u64,
+    pub(crate) reason: &'static str,
+    pub(crate) guest_key: u64,
+    pub(crate) guest: GuestView,
+    pub(crate) old: Binding,
+    pub(crate) new: Binding,
+    pub(crate) mip_compare: Option<MipComparison>,
+}
+
+impl Event {
+    fn write(&self, out: &mut impl Write, seq: u64) -> io::Result<()> {
+        write!(out,
+            "{{\"type\":\"event\",\"seq\":{seq},\"heap_id\":{},\"slot\":{},\"handle\":{},\"near_present\":{},\"ms\":{},\"started\":{},\"finished\":{},\"after\":{},\"reason\":\"{}\",\"guest_key\":{},\"guest\":",
+            self.heap_id, self.slot, self.handle, self.near_present, self.ms,
+            self.started, self.finished, self.after, self.reason, self.guest_key)?;
+        write_guest(out, self.guest)?;
+        write!(out, ",\"old\":")?;
+        self.old.write(out)?;
+        write!(out, ",\"new\":")?;
+        self.new.write(out)?;
+        if let Some(compare) = &self.mip_compare {
+            write!(out, ",\"mip_compare\":")?;
+            compare.write(out)?;
+        }
+        writeln!(out, "}}")
+    }
+}
+
+#[derive(Default)]
+struct Losses {
+    full: AtomicU64,
+    budget: AtomicU64,
+    mip_compare_budget: AtomicU64,
+    mip_compare_bytes: AtomicU64,
+}
+
+struct Recorder {
+    first: u64,
+    end: u64,
+    tried: u64,
+    accepted: u64,
+    mip_compare_bytes: usize,
+    send: mpsc::SyncSender<(u64, Event)>,
+    losses: Arc<Losses>,
+}
+
+static RECORDING: Mutex<Option<Recorder>> = Mutex::new(None);
+static END: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_DLSS_CAPTURE_THIRD_SLOT_HISTORY"))
+}
+
+pub(super) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
+    if !enabled() {
+        return;
+    }
+    let path = folder.join(format!("gbuffer-third-slot-history-{burst}.jsonl"));
+    let file = match File::create_new(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "G-buffer slot history: cannot create journal");
+            return;
+        }
+    };
+    let (send, receive) = mpsc::sync_channel(QUEUE_LIMIT);
+    let losses = Arc::new(Losses::default());
+    let writer_losses = Arc::clone(&losses);
+    // Include a restoration published immediately after the final draw.
+    let end = last.saturating_add(1);
+    if let Err(error) = std::thread::Builder::new().name("victory-slot-history".into()).spawn(move || {
+        if let Err(error) = write_journal(file, burst, first, last, end, receive, &writer_losses) {
+            tracing::warn!(%error, burst, "G-buffer slot history: write failed");
+        }
+    }) {
+        tracing::warn!(%error, burst, "G-buffer slot history: writer unavailable");
+        return;
+    }
+    let mut slot = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(Recorder { first, end, tried: 0, accepted: 0, mip_compare_bytes: 0, send, losses });
+    END.store(end, Release);
+}
+
+pub(super) fn close_after(presented: u64) {
+    let end = END.load(Acquire);
+    if end == 0 || presented < end {
+        return;
+    }
+    let mut slot = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|record| presented >= record.end) {
+        END.store(0, Release);
+        *slot = None;
+    }
+}
+
+/// A cheap gate on every descriptor write. No descriptor lock is held by
+/// the writer thread, and the renderer never waits on the filesystem.
+pub(crate) fn active() -> Option<u64> {
+    let end = END.load(Acquire);
+    if end == 0 {
+        return None;
+    }
+    let present = crate::queue::presented().saturating_add(1);
+    (present <= end).then_some(present)
+}
+
+pub(crate) fn reserve_mip_comparison(present: u64, prefix_bytes: usize) -> bool {
+    let Ok(mut slot) = RECORDING.try_lock() else { return false };
+    let Some(record) = slot.as_mut() else { return false };
+    if !(record.first..=record.end).contains(&present) {
+        return false;
+    }
+    let Some(bytes) = prefix_bytes.checked_mul(2) else { return false };
+    let next = record.mip_compare_bytes.saturating_add(bytes);
+    if next > MIP_COMPARE_BYTES_LIMIT {
+        record.losses.mip_compare_budget.fetch_add(1, Relaxed);
+        return false;
+    }
+    record.mip_compare_bytes = next;
+    record.losses.mip_compare_bytes.store(next as u64, Relaxed);
+    true
+}
+
+pub(crate) fn record(event: Event) {
+    let mut slot = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(record) = slot.as_mut() else { return };
+    if !(record.first..=record.end).contains(&event.near_present) {
+        return;
+    }
+    record.tried += 1;
+    if record.accepted >= EVENT_LIMIT {
+        record.losses.budget.fetch_add(1, Relaxed);
+        return;
+    }
+    match record.send.try_send((record.tried, event)) {
+        Ok(()) => record.accepted += 1,
+        Err(mpsc::TrySendError::Full(_)) => { record.losses.full.fetch_add(1, Relaxed); }
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            END.store(0, Release);
+            *slot = None;
+        }
+    }
+}
+
+fn write_journal(
+    file: File,
+    burst: usize,
+    first: u64,
+    last: u64,
+    end: u64,
+    receive: mpsc::Receiver<(u64, Event)>,
+    losses: &Losses,
+) -> io::Result<()> {
+    let mut out = BufWriter::new(file);
+    writeln!(out, "{{\"type\":\"window\",\"phase\":\"start\",\"burst\":{burst},\"first_present\":{first},\"last_present\":{last},\"event_last_present\":{end},\"event_limit\":{EVENT_LIMIT},\"queue_limit\":{QUEUE_LIMIT},\"mip_compare_bytes_limit\":{MIP_COMPARE_BYTES_LIMIT}}}")?;
+    out.flush()?;
+    let mut published = 0;
+    let mut reported = (0, 0);
+    let mut flush_at = Instant::now() + FLUSH;
+    loop {
+        let closed = match receive.recv_timeout(flush_at.saturating_duration_since(Instant::now())) {
+            Ok((seq, event)) => {
+                event.write(&mut out, seq)?;
+                published += 1;
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+        };
+        if closed || Instant::now() >= flush_at {
+            let (full, budget) = (losses.full.load(Relaxed), losses.budget.load(Relaxed));
+            if reported != (full, budget) {
+                writeln!(out, "{{\"type\":\"overflow\",\"queue_full\":{full},\"budget\":{budget}}}")?;
+                reported = (full, budget);
+            }
+            if closed {
+                let mip_bytes = losses.mip_compare_bytes.load(Relaxed);
+                let mip_budget = losses.mip_compare_budget.load(Relaxed);
+                writeln!(out, "{{\"type\":\"window\",\"phase\":\"end\",\"burst\":{burst},\"published\":{published},\"queue_full\":{full},\"budget\":{budget},\"mip_compare_bytes\":{mip_bytes},\"mip_compare_budget\":{mip_budget}}}")?;
+            }
+            out.flush()?;
+            if closed {
+                return Ok(());
+            }
+            flush_at = Instant::now() + FLUSH;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_real_resource_or_its_visible_mip() {
+        let mut binding = Binding {
+            key: 1,
+            kind: "real",
+            guest: GuestView::default(),
+            host: HostView { dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, width: 128, height: 256, ..HostView::default() },
+        };
+        assert!(binding.matches());
+        binding.host.width = 512;
+        binding.host.height = 1024;
+        assert!(!binding.matches());
+        binding.guest.mip = 2;
+        assert!(binding.matches());
+        binding.host.width = 1;
+        binding.host.height = 1;
+        assert!(!binding.matches());
+    }
+}

@@ -2075,11 +2075,26 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    #[cfg(feature = "diagnostics")]
+    let dlss_capture = if crate::capture::dlss::claim() {
+        textures[COLOUR].as_ref().and_then(|(colour, state)| {
+            crate::capture::dlss::copy(host, up.resources[COLOUR].0, colour, *state)
+        })
+    } else {
+        None
+    };
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
     crate::external::output_written(up.resources[OUTPUT].0);
+    #[cfg(feature = "diagnostics")]
+    if let Some(input) = dlss_capture
+        && let Some((output, state)) = &textures[OUTPUT]
+        && let Some(output) = crate::capture::dlss::copy(host, up.resources[OUTPUT].0, output, *state)
+    {
+        host.keep_dlss_capture(crate::capture::dlss::Pair::new(id, camera.render, camera.output, up.pre_exposure, input, output));
+    }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if recorded.over_budget {

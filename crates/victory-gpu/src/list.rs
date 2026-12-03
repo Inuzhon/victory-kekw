@@ -1072,19 +1072,24 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+        1 => {
+            let alias = Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    host(b.first)?
+                },
+                second: if b.second == 0 {
+                    0
+                } else {
+                    host(b.second as This)? as u64
+                },
+                ..*b
+            };
+            #[cfg(feature = "diagnostics")]
+            list.note_early_rt_alias();
+            Some(alias)
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1591,6 +1596,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            #[cfg(feature = "diagnostics")]
+            crate::capture::dlss::copy_gbuffer(list, src, from, to);
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format

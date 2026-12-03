@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+pub(crate) mod dlss;
+
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -57,6 +59,7 @@ static REQUESTS: RequestedFrames = RequestedFrames {
 };
 
 pub(crate) fn poll_request(presented: u64) {
+    dlss::poll_third_region(presented);
     static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let marker = MARKER.get_or_init(|| {
         if crate::switch::on("VICTORY_CAPTURE_ON_REQUEST") {
@@ -371,6 +374,50 @@ fn read_back_of(
     sub: u32,
 ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     crate::screenshot::read_back(device, list, texture, sub)
+}
+
+fn rgba8_readback_pitch(width: u32) -> u32 {
+    (4 * width).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+}
+
+/// Copies a checked box in a single-sample RGBA8 subresource in COPY_SOURCE.
+fn read_back_rgba8_region(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    [left, top, right, bottom]: [u32; 4],
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let (width, height) = (right - left, bottom - top);
+    let pitch = rgba8_readback_pitch(width);
+    let host = crate::host::host_made()?;
+    let buffer = host.read_back_buffer(u64::from(pitch) * u64::from(height))?;
+    let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        Offset: 0,
+        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Width: width,
+            Height: height,
+            Depth: 1,
+            RowPitch: pitch,
+        },
+    };
+    let area = D3D12_BOX { left, top, front: 0, right, bottom, back: 1 };
+    // SAFETY: the caller checked that the source box is in the single-sample
+    // RGBA8 surface. Formats in this family are copied as bytes. Destination
+    // offset zero and the aligned pitch fit the live COPY_DEST buffer.
+    unsafe {
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
+    }
+    Some((buffer, footprint))
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).

@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
+#[cfg(feature = "diagnostics")]
+use crate::capture::dlss::slots as slot_history;
 use crate::host::host;
 
 /// The stride words occupy the start of the upload buffer. The aligned tail
@@ -188,6 +190,8 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Short-lived proofs for the opt-in delayed BC7 keep, keyed by slot.
+    visible_mip_keeps: VisibleMipKeeps,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -455,6 +459,110 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+fn slot_guest_view(key: u64) -> slot_history::GuestView {
+    let view = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten();
+    let mut guest = slot_history::GuestView::default();
+    let words = match &view {
+        Some(View::Shader(object, desc)) => {
+            guest.object = *object as u64;
+            desc.as_ref().map(|words| &words[..])
+        }
+        Some(View::Placed(false, _, words)) => {
+            guest.address = u64::from(words[10]) | u64::from(words[11]) << 32;
+            Some(&words[..10])
+        }
+        _ => None,
+    };
+    if let Some(words) = words {
+        guest.format = crate::resource::pc_format(words[0]) as i32;
+        guest.dimension = words[1] as i32;
+        if guest.dimension == D3D12_SRV_DIMENSION_TEXTURE2D.0 || guest.dimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 {
+            // Both Texture2D SRV layouts start with most-detailed mip and level count.
+            guest.mip = words[4];
+            guest.levels = words[5];
+        }
+    }
+    guest
+}
+
+#[cfg(feature = "diagnostics")]
+impl HostHeap {
+    fn slot_binding(&self, index: u32, key: u64) -> slot_history::Binding {
+        use windows::core::Interface;
+
+        let guest = slot_guest_view(key);
+        let Some(resource) = self.kept_in(index) else {
+            return slot_history::Binding { key, kind: "null", guest, host: slot_history::HostView::default() };
+        };
+        // SAFETY: this live resource is the one the slot held before or after
+        // publication, retained while its descriptor is read.
+        let desc = unsafe { resource.GetDesc() };
+        let is_neutral = NEUTRAL_TEXTURES.iter().filter_map(|cell| cell.get()?.as_ref())
+            .any(|candidate| candidate.as_raw() == resource.as_raw());
+        let kind = if is_neutral {
+            "neutral"
+        } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            "other"
+        } else {
+            "real"
+        };
+        let host = slot_history::HostView {
+            resource: resource.as_raw() as u64,
+            dimension: desc.Dimension.0,
+            width: desc.Width,
+            height: desc.Height,
+            format: desc.Format.0,
+            layers: desc.DepthOrArraySize,
+            levels: desc.MipLevels,
+        };
+        slot_history::Binding { key, kind, guest, host }
+    }
+
+    fn before_slot_publish(&self, index: u32, shown: u64) -> Option<slot_history::Binding> {
+        if self.sampler || index >= self.count || slot_history::active().is_none() {
+            return None;
+        }
+        Some(self.slot_binding(index, shown))
+    }
+
+    fn after_slot_publish(
+        &self, index: u32, old: Option<slot_history::Binding>, [handle, guest_key]: [u64; 2], reason: &'static str, after: u64,
+    ) {
+        self.record_slot_publish(index, old, [handle, guest_key], reason, after, None);
+    }
+
+    fn record_slot_publish(
+        &self, index: u32, old: Option<slot_history::Binding>, [handle, guest_key]: [u64; 2], reason: &'static str, after: u64,
+        old_mip_resource: Option<&ID3D12Resource>,
+    ) {
+        let (Some(old), Some(near_present)) = (old, slot_history::active()) else { return };
+        let new = self.slot_binding(index, self.made.get(index).unwrap_or(0));
+        // These decisions keep the old binding, so record them even though
+        // there was no shader-visible descriptor write.
+        let kept_visible = matches!(reason, "mirror_keep_visible_mips"
+            | "show_ahead_keep_visible_mips" | "show_after_keep_visible_mips"
+            | "show_ahead_reuse_visible_mips" | "show_after_reuse_visible_mips");
+        if !(old.matches() || new.matches())
+            || (!kept_visible && old.key == new.key && old.host.resource == new.host.resource && old.kind == new.kind)
+        {
+            return;
+        }
+        let guest = if guest_key == new.key { new.guest } else { slot_guest_view(guest_key) };
+        let (started, finished) = crate::host::submissions();
+        let ms = crate::host::now_ms();
+        let mip_compare = if reason == "mirror_wait_table" && new.kind == "neutral" {
+            old_mip_resource.and_then(|held| compare_moved_mips(old.key, guest_key, held, near_present))
+        } else {
+            None
+        };
+        slot_history::record(slot_history::Event {
+            heap_id: self.id, slot: index, handle, near_present, ms,
+            started, finished, after, reason, guest_key, guest, old, new, mip_compare,
+        });
+    }
+}
+
 /// The kinds of texture a gray stand-in is made for, in the place of one
 /// that is not there yet ([`neutral_of`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -483,9 +591,10 @@ pub(crate) fn neutral_all_kinds() -> bool {
 
 /// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
-    TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+    NEUTRAL_TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
 }
+
+static NEUTRAL_TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
 /// R8G8B8A8 0x80, every face of a cube filled.
@@ -3438,6 +3547,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            visible_mip_keeps: VisibleMipKeeps::default(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -4225,9 +4335,13 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            #[cfg(feature = "diagnostics")]
+            let before = self.before_slot_publish(slot, key);
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
+                #[cfg(feature = "diagnostics")]
+                self.after_slot_publish(slot, before, [0, key], "reshow", 0);
                 remade += 1;
             }
         }
@@ -4275,7 +4389,7 @@ impl HostHeap {
             self.gone_slots.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
             GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
-            self.unmake(index);
+            self.unmake(index, "stream_gone");
         }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -4307,14 +4421,14 @@ impl HostHeap {
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
     pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        if self.show_later(index, handle, key) {
+        if self.show_later(index, handle, key, "show_after_wait") {
             self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
     /// What slot `index` shows until the uploaded record `key` is shown.
     /// A changed record leaves the slot and its pending work alone.
-    fn show_later(&self, index: u32, handle: u64, key: u64) -> bool {
+    fn show_later(&self, index: u32, handle: u64, key: u64, reason: &'static str) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
@@ -4328,11 +4442,31 @@ impl HostHeap {
             if shown == key || record_key(handle) != key {
                 return false;
             }
+            // Capture the write cycle before this stage marks the texture
+            // seen. That bookkeeping can advance the state for the same key.
+            let stage = if keep_visible_mips() && !self.sampler {
+                let state = self.visible_mip_state(index);
+                match reason {
+                    "show_ahead_wait" => Some(MipKeepStage::Ahead(state)),
+                    "show_after_wait" => Some(MipKeepStage::After(state)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+            let kept = old.is_some_and(|old| {
+                if let Some(stage) = stage {
+                    self.keep_delayed_visible_mips(index, handle, [shown, key], &old, &view, stage)
+                } else {
+                    kept_meanwhile(&old, &view)
+                }
+            });
             if shown == 0 || !kept {
+                #[cfg(feature = "diagnostics")]
+                let before = self.before_slot_publish(index, shown);
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
@@ -4342,6 +4476,8 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.keep(index, kept);
+                #[cfg(feature = "diagnostics")]
+                self.after_slot_publish(index, before, [handle, key], reason, 0);
             }
             stale
         };
@@ -4352,7 +4488,7 @@ impl HostHeap {
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64, key: u64) {
-        if !self.show_later(index, handle, key) {
+        if !self.show_later(index, handle, key, "show_ahead_wait") {
             return;
         }
         let heap = std::ptr::from_ref(self) as usize;
@@ -4493,7 +4629,8 @@ impl HostHeap {
         }
         let (published, stale) = {
             let _made = self.made.lock(index);
-            if self.made.get(index) == Some(key) {
+            let shown = self.made.get(index);
+            if shown == Some(key) {
                 return false;
             }
             if record_key(handle) != key {
@@ -4503,12 +4640,16 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
+            #[cfg(feature = "diagnostics")]
+            let before = self.before_slot_publish(index, shown.unwrap_or(0));
             if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
                 self.keep(index, kept);
+                #[cfg(feature = "diagnostics")]
+                self.after_slot_publish(index, before, [handle, key], "upload_publish", 0);
                 (true, stale)
             } else {
                 (false, stale)
@@ -4573,6 +4714,8 @@ impl HostHeap {
                     continue;
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let before = self.before_slot_publish(f.index, shown);
             if let Some(kept) = make(&view, self.at(f.index)) {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
@@ -4582,6 +4725,9 @@ impl HostHeap {
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
                 self.keep(f.index, kept);
+                #[cfg(feature = "diagnostics")]
+                self.after_slot_publish(f.index, before, [f.handle, f.key],
+                    if f.late.is_some() { "late_flip" } else { "flip" }, f.after);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -4692,7 +4838,7 @@ impl HostHeap {
         }
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
-        self.unmake(index);
+        self.unmake(index, "slot_evict");
         Some(true)
     }
 
@@ -4707,11 +4853,13 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held. Under its lock ([`Made`]).
-    fn unmake(&self, index: u32) {
+    fn unmake(&self, index: u32, _reason: &'static str) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let before = self.before_slot_publish(index, key);
         self.made.set(index, 0);
         if key == 0 {
             return;
@@ -4727,6 +4875,8 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, kept);
+        #[cfg(feature = "diagnostics")]
+        self.after_slot_publish(index, before, [0, 0], _reason, 0);
     }
 
     /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
@@ -4737,6 +4887,8 @@ impl HostHeap {
         let Some(key) = self.made.get(index) else {
             return;
         };
+        #[cfg(feature = "diagnostics")]
+        let before = self.before_slot_publish(index, key);
         self.made.set(index, 0);
         if key == 0 {
             return;
@@ -4752,6 +4904,8 @@ impl HostHeap {
         self.clear_twin(index);
         self.write_stride(index, 0);
         self.keep(index, kept);
+        #[cfg(feature = "diagnostics")]
+        self.after_slot_publish(index, before, [0, 0], "stream_gone_neutral", 0);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4764,7 +4918,7 @@ impl HostHeap {
             }
             let _made = self.made.lock(slot);
             if self.made.get(slot) == Some(key) {
-                self.unmake(slot);
+                self.unmake(slot, "overlap_stale");
             }
         }
     }
@@ -5234,6 +5388,7 @@ impl HostHeap {
 
     pub(super) fn copied_view_address_sync(&self, index: u32, handle: u64, seen: [u32; 3], in_place: bool) {
         let seen_key = u64::from(seen[2]) << 32 | u64::from(seen[1]);
+        let _ = self.visible_mip_keeps.take(index, Some(seen_key));
         let has_table = self.strides.is_some() && index < self.count;
         let quick_stale = self.quick.get(index as usize).is_some_and(|q| {
             let cur = q.load(Ordering::Acquire);
@@ -5774,6 +5929,7 @@ impl HostHeap {
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
+        let _ = self.visible_mip_keeps.take(index, None);
         self.copy_to(index, 0);
     }
 
@@ -5946,6 +6102,11 @@ impl HostHeap {
             }
             return None;
         }
+        // A non-draw mirror is a fresh guest write, even if it writes the
+        // same descriptor record back and the quick path can serve it.
+        if !for_draw {
+            let _ = self.visible_mip_keeps.take(index, None);
+        }
         // Made from this record, and nothing has changed it: most of the
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
@@ -5973,9 +6134,13 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
+                #[cfg(feature = "diagnostics")]
+                let before = self.before_slot_publish(index, shown);
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                #[cfg(feature = "diagnostics")]
+                self.after_slot_publish(index, before, [handle, 0], "mirror_empty_record", 0);
                 self.note_tlas_slot(index, None);
                 let _ = self.note_buffer_inner(index, None, false, batch);
             } else if for_draw {
@@ -6027,7 +6192,11 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) {
-                    let kept = kept_meanwhile(&old, &view);
+                    let kept = if waiting.is_none() {
+                        self.keep_delayed_visible_mips(index, handle, [shown, key], &old, &view, MipKeepStage::Mirror)
+                    } else {
+                        kept_meanwhile(&old, &view)
+                    };
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -6058,6 +6227,8 @@ impl HostHeap {
                 let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
+                    let before = self.before_slot_publish(index, shown);
+                    #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
@@ -6065,6 +6236,8 @@ impl HostHeap {
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
+                    #[cfg(feature = "diagnostics")]
+                    self.after_slot_publish(index, before, [handle, key], "new_after_older_submits", after);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
@@ -6078,6 +6251,17 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
+            #[cfg(feature = "diagnostics")]
+            let before = self.before_slot_publish(index, shown);
+            #[cfg(feature = "diagnostics")]
+            let old_mip_resource = if later && waiting.is_none()
+                && before.is_some_and(|old| old.kind == "real" && old.matches()
+                    && old.guest.format == DXGI_FORMAT_BC7_UNORM_SRGB.0 && old.guest.address != 0)
+            {
+                self.kept_in(index)
+            } else {
+                None
+            };
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
@@ -6093,14 +6277,108 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
+            #[cfg(feature = "diagnostics")]
+            let reason = if waiting.is_some() {
+                "mirror_wait_texture"
+            } else if later {
+                "mirror_wait_table"
+            } else if kept.is_none() {
+                "mirror_make_fallback"
+            } else if for_draw {
+                "mirror_draw"
+            } else {
+                "mirror_now"
+            };
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten().or(stand_in));
+            #[cfg(feature = "diagnostics")]
+            self.record_slot_publish(index, before, [handle, key], reason, 0, old_mip_resource.as_ref());
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
         Some((view, already_tabled))
+    }
+
+    /// Keep a slot's existing BC7 descriptor through a late rewrite that
+    /// would otherwise put the neutral texture in it. The texture pass
+    /// still sees the new guest record and uploads it in the usual way.
+    fn keep_delayed_visible_mips(
+        &self, index: u32, handle: u64, keys: [u64; 2], old: &View, new: &View, stage: MipKeepStage,
+    ) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+
+        if self.sampler || !keep_visible_mips() {
+            return kept_meanwhile(old, new);
+        }
+        let [old_key, new_key] = keys;
+        let present = crate::queue::presented();
+        let now = crate::host::now_us();
+        let saved = stage.prior_state().and_then(|state| {
+            let saved = self.visible_mip_keeps.get(index)?;
+            if saved.keys != keys || saved.handle != handle || saved.state != state || !saved.live(present, now) {
+                return None;
+            }
+            // The slot still holds this live COM object. Its id cannot be
+            // recycled while held, and a descriptor write drops its proof.
+            let kept = self.kept.get(index as usize)?.try_lock().ok()?;
+            kept.as_ref().is_some_and(|texture| texture.as_raw() as usize == saved.resource).then_some(saved)
+        });
+        let reused = saved.is_some();
+        let mut evidence = if let Some(saved) = saved {
+            saved
+        } else {
+            if kept_meanwhile(old, new) {
+                return true;
+            }
+            let Some(mips) = MovedMips::new(old, new) else { return false };
+            let Some(kept) = self.kept.get(index as usize).and_then(|slot| slot.try_lock().ok()?.clone()) else {
+                return false;
+            };
+            let Some(held) = mips.matches_kept(&kept) else { return false };
+            VisibleMipEvidence {
+                keys, handle, state: 0, resource: kept.as_raw() as usize, present, checked_at: now, held,
+                first_mip: mips.first_mip, prefix_bytes: mips.prefix_bytes, visible_bytes: mips.visible_bytes,
+                old_address: mips.old_address, new_address: mips.new_address,
+            }
+        };
+        let now = crate::host::now_us();
+        let present = crate::queue::presented();
+        if record_key(handle) != new_key {
+            return false;
+        }
+        // The current handler may have advanced the queue stamp for this
+        // same record. Keep the original time limit across all repeats.
+        let state = self.visible_mip_state(index);
+        if reused && (!evidence.live(present, now) || !self.visible_mip_keeps.advance(index, evidence, state)) {
+            return kept_meanwhile(old, new);
+        }
+        evidence.state = state;
+        let reason = stage.reason(reused);
+        let total = VISIBLE_MIPS_KEPT.fetch_add(1, Relaxed) + 1;
+        if total <= 32 || total.is_power_of_two() {
+            tracing::info!(
+                total, reason, heap_id = self.id, slot = index, handle, old_key, new_key,
+                reused, proof_age_us = now.saturating_sub(evidence.checked_at), proof_present = evidence.present,
+                slot_state = evidence.state, old_address = evidence.old_address, new_address = evidence.new_address,
+                first_mip = evidence.first_mip, prefix_bytes = evidence.prefix_bytes, visible_bytes = evidence.visible_bytes,
+                old_host_serial = evidence.held.serial, old_host_base = evidence.held.base,
+                held_from = evidence.held.first, held_bytes = evidence.held.bytes,
+                "kept the old slot with equal visible BC7 mips and a matching staging digest (VICTORY_KEEP_SHOWN=visible-mips)"
+            );
+        }
+        if !reused {
+            self.visible_mip_keeps.remember(index, evidence, present, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        self.after_slot_publish(index, self.before_slot_publish(index, old_key), [handle, new_key], reason, 0);
+        true
+    }
+
+    fn visible_mip_state(&self, index: u32) -> u32 {
+        self.slot_state[index as usize].load(Ordering::Acquire)
     }
 
     /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
@@ -7551,9 +7829,9 @@ fn keep_shown() -> u8 {
 /// `VICTORY_KEEP_SHOWN=checked`, on unless the variable holds a number: as 1,
 /// except that a slot written with a texture of the same description placed
 /// elsewhere ([`Kin::Moved`]) goes on showing the old one only where both
-/// memories begin and end with the same bytes, i.e. the title moved the
-/// texture. Otherwise it shows the neutral texture until the new one's upload
-/// has run.
+/// memories begin and end with the same bytes. `visible-mips` starts with
+/// this check and adds a narrow check for the sampled part of a delayed BC7
+/// rewrite.
 ///
 /// Why: "the same kind elsewhere" also matches a streamer reusing a slot for
 /// a different texture of the same size and format (e.g. an albedo where a
@@ -7562,7 +7840,129 @@ fn keep_shown() -> u8 {
 /// map of the same size, a different one each run.
 fn keep_checked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").map_or(true, |v| v.trim() == "checked"))
+    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").map_or(true, |v| matches!(v.trim(), "checked" | "visible-mips")))
+}
+
+fn keep_visible_mips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").is_ok_and(|v| v.trim() == "visible-mips"))
+}
+
+static VISIBLE_MIPS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+enum MipKeepStage {
+    Mirror,
+    Ahead(u32),
+    After(u32),
+}
+
+impl MipKeepStage {
+    fn prior_state(self) -> Option<u32> {
+        match self {
+            Self::Mirror => None,
+            Self::Ahead(state) | Self::After(state) => Some(state),
+        }
+    }
+
+    fn reason(self, reused: bool) -> &'static str {
+        match (self, reused) {
+            (Self::Mirror, _) => "mirror_keep_visible_mips",
+            (Self::Ahead(_), false) => "show_ahead_keep_visible_mips",
+            (Self::After(_), false) => "show_after_keep_visible_mips",
+            (Self::Ahead(_), true) => "show_ahead_reuse_visible_mips",
+            (Self::After(_), true) => "show_after_reuse_visible_mips",
+        }
+    }
+}
+
+/// Earlier stages of the same delayed rewrite saw both CPU prefixes and
+/// confirmed the digest of the resource in this slot. Store its address
+/// solely as an identity. The normal slot retains the real COM reference.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisibleMipEvidence {
+    keys: [u64; 2],
+    handle: u64,
+    state: u32,
+    resource: usize,
+    present: u64,
+    checked_at: u64,
+    held: HeldMipMatch,
+    first_mip: u32,
+    prefix_bytes: usize,
+    visible_bytes: usize,
+    old_address: usize,
+    new_address: usize,
+}
+
+impl VisibleMipEvidence {
+    fn live(&self, present: u64, now: u64) -> bool {
+        // The V22 handlers ran 6–8 ms apart in the same present. Allow
+        // half a frame at 30 FPS, never into another present.
+        present == self.present && now.saturating_sub(self.checked_at) <= 16_000
+    }
+}
+
+const VISIBLE_MIP_KEEP_SLOTS: usize = 64;
+
+#[derive(Default)]
+struct VisibleMipKeepSlot {
+    /// Title slot index plus one, or zero. Skip the lock for other slots.
+    index: std::sync::atomic::AtomicU32,
+    evidence: Mutex<Option<VisibleMipEvidence>>,
+}
+
+/// Direct mapped and allocated only when visible-mips has a proof. A
+/// collision loses a proof, so the caller rechecks the texture as usual.
+#[derive(Default)]
+struct VisibleMipKeeps {
+    slots: std::sync::OnceLock<Box<[VisibleMipKeepSlot; VISIBLE_MIP_KEEP_SLOTS]>>,
+}
+
+impl VisibleMipKeeps {
+    fn slot(&self, index: u32) -> Option<&VisibleMipKeepSlot> {
+        let slot = &self.slots.get()?[index as usize % VISIBLE_MIP_KEEP_SLOTS];
+        (slot.index.load(Ordering::Acquire) == index + 1).then_some(slot)
+    }
+
+    fn get(&self, index: u32) -> Option<VisibleMipEvidence> {
+        let slot = self.slot(index)?;
+        let saved = slot.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        (slot.index.load(Ordering::Relaxed) == index + 1).then_some(*saved).flatten()
+    }
+
+    fn take(&self, index: u32, keep_if_guest_key: Option<u64>) -> Option<VisibleMipEvidence> {
+        let slot = self.slot(index)?;
+        let mut saved = slot.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.index.load(Ordering::Relaxed) != index + 1
+            || saved.as_ref().is_some_and(|proof| Some(proof.keys[1]) == keep_if_guest_key)
+        {
+            return None;
+        }
+        slot.index.store(0, Ordering::Release);
+        saved.take()
+    }
+
+    fn advance(&self, index: u32, prior: VisibleMipEvidence, state: u32) -> bool {
+        let Some(slot) = self.slot(index) else { return false };
+        let mut saved = slot.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.index.load(Ordering::Relaxed) != index + 1 || *saved != Some(prior) {
+            return false;
+        }
+        *saved = Some(VisibleMipEvidence { state, ..prior });
+        true
+    }
+
+    fn remember(&self, index: u32, evidence: VisibleMipEvidence, present: u64, now: u64) {
+        if !evidence.live(present, now) {
+            return;
+        }
+        let slots = self.slots.get_or_init(|| Box::new(std::array::from_fn(|_| VisibleMipKeepSlot::default())));
+        let slot = &slots[index as usize % VISIBLE_MIP_KEEP_SLOTS];
+        let mut saved = slot.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        *saved = Some(evidence);
+        slot.index.store(index + 1, Ordering::Release);
+    }
 }
 
 /// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
@@ -7596,6 +7996,214 @@ fn moved_whole(old: &View, new: &View) -> bool {
         return false;
     };
     same_ends(at(from), at(to), bytes, |at, out| crate::host::read_into(at as *const u8, out))
+}
+
+const MOVED_MIP_PREFIX_LIMIT: usize = 256 << 10;
+
+struct MovedMips<'a> {
+    resource: &'a [u32; 14],
+    layout: victory_formats::texture::Layout,
+    first_mip: u32,
+    layout_from: u32,
+    prefix_bytes: usize,
+    visible_bytes: usize,
+    old_address: usize,
+    new_address: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeldMipMatch {
+    serial: u64,
+    base: u32,
+    first: u32,
+    bytes: usize,
+}
+
+impl<'a> MovedMips<'a> {
+    fn new(old: &'a View, new: &View) -> Option<Self> {
+        if kin(old, new) != Kin::Moved {
+            return None;
+        }
+        let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
+            return None;
+        };
+        if crate::resource::pc_format(from[0]) != DXGI_FORMAT_BC7_UNORM_SRGB.0 as u32
+            || from[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || from[6] != 0
+            || from[..10] != to[..10] || from[12..] != to[12..]
+        {
+            return None;
+        }
+        let first_mip = from[4];
+        let layout = crate::resource::moved_bc7_layout(resource)?;
+        let end = layout.desc.mips;
+        if first_mip < 2 || first_mip >= end || (from[5] != u32::MAX && from[5].checked_add(first_mip)? != end) {
+            return None;
+        }
+        let layout_from = crate::resource::read_from(&layout, first_mip);
+        let prefix_bytes = usize::try_from(layout.bytes_from(layout_from)).ok()?;
+        let visible_bytes = layout.mips[first_mip as usize..].iter()
+            .map(|mip| mip.width as usize * mip.height as usize * 16)
+            .sum::<usize>();
+        let address = |desc: &[u32]| usize::try_from(u64::from(desc[10]) | u64::from(desc[11]) << 32).ok();
+        let (old_address, new_address) = (address(from)?, address(to)?);
+        if old_address == 0 || new_address == 0 || visible_bytes == 0
+            || visible_bytes > prefix_bytes || prefix_bytes > MOVED_MIP_PREFIX_LIMIT
+        {
+            return None;
+        }
+        old_address.checked_add(prefix_bytes)?;
+        new_address.checked_add(prefix_bytes)?;
+        Some(Self { resource, layout, first_mip, layout_from, prefix_bytes, visible_bytes, old_address, new_address })
+    }
+
+    fn old_copy(&self) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+        crate::resource::try_placed_copy(self.old_address as u64, self.resource)
+    }
+
+    fn read_pair(&self, old_len: usize) -> (Option<MipPrefixRead>, Option<MipPrefixRead>) {
+        // Keep both mappings in place while taking the snapshots. A busy
+        // remap can make either snapshot unavailable. Title writes can
+        // still run while these mapping guards are held.
+        let old_map = crate::watch::title_memory_reading_of_now(self.old_address, old_len);
+        let new_map = crate::watch::title_memory_reading_of_now(self.new_address, self.prefix_bytes);
+        let old = old_map.as_ref().map(|_| read_mip_prefix(self.old_address, old_len));
+        let new = new_map.as_ref().map(|_| read_mip_prefix(self.new_address, self.prefix_bytes));
+        (old, new)
+    }
+
+    fn matches_kept(&self, kept: &ID3D12Resource) -> Option<HeldMipMatch> {
+        use windows::core::Interface;
+
+        let copy = self.old_copy()?;
+        if copy.texture.as_raw() != kept.as_raw() || copy.tiled.is_some() || copy.aliased_rt.is_some() {
+            return None;
+        }
+        let (first, digest) = (*copy.holds.try_lock().ok()?)?;
+        if !(copy.base..=self.layout_from).contains(&first) {
+            return None;
+        }
+        let bytes = usize::try_from(self.layout.bytes_from(first)).ok()?;
+        if !(self.prefix_bytes..=MOVED_MIP_PREFIX_LIMIT).contains(&bytes) {
+            return None;
+        }
+        self.old_address.checked_add(bytes)?;
+        let (old, new) = self.read_pair(bytes);
+        let (old, new) = (old.as_ref()?.complete()?, new.as_ref()?.complete()?);
+        // The layout is the same at both addresses, so an exact tiled
+        // prefix match already covers every visible block. Hash the whole
+        // old upload range, even when it started at a larger mip.
+        if &old[..self.prefix_bytes] != new || crate::texture::digest(old) != digest {
+            return None;
+        }
+        // Holds records staging bytes and can be set before the GPU copy
+        // completes. The digest is corroboration for this opt-in experiment,
+        // not a post-fence certificate of the texture on the GPU.
+        if !std::sync::Arc::ptr_eq(&copy, &self.old_copy()?)
+            || *copy.holds.try_lock().ok()? != Some((first, digest))
+        {
+            return None;
+        }
+        Some(HeldMipMatch { serial: copy.serial, base: copy.base, first, bytes })
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn compare_moved_mips(
+    old_key: u64, new_key: u64, kept: &ID3D12Resource, present: u64,
+) -> Option<slot_history::MipComparison> {
+    use windows::core::Interface;
+
+    let old = view_at(old_key as u32, (old_key >> 32) as u32)?;
+    let new = view_at(new_key as u32, (new_key >> 32) as u32)?;
+    let moved = MovedMips::new(&old, &new)?;
+    let MovedMips { ref layout, first_mip, layout_from, prefix_bytes, visible_bytes, .. } = moved;
+    let end = layout.desc.mips;
+    if !slot_history::reserve_mip_comparison(present, prefix_bytes) {
+        return None;
+    }
+    let (old_snapshot, new_snapshot) = moved.read_pair(prefix_bytes);
+    let old_bytes = old_snapshot.as_ref().and_then(MipPrefixRead::complete);
+    let new_bytes = new_snapshot.as_ref().and_then(MipPrefixRead::complete);
+    let prefix_equal = old_bytes.zip(new_bytes).map(|(old, new)| old == new);
+    let visible_equal = old_bytes.zip(new_bytes)
+        .and_then(|(old, new)| compare_visible_bc7(layout, first_mip, old, new));
+
+    let copy = moved.old_copy();
+    let old_kept_matches = copy.as_ref().map(|copy| copy.texture.as_raw() == kept.as_raw());
+    let displayed = copy.as_ref().filter(|_| old_kept_matches == Some(true));
+    let held = displayed.and_then(|copy| copy.holds.try_lock().ok().and_then(|held| *held));
+    let held_from = held.map(|(first, _)| first);
+    let held_prefix_bytes = held_from.filter(|&first| first < end).map(|first| layout.bytes_from(first));
+    let (held_hash_status, held_hash_matches_new) = match (old_kept_matches, held, new_bytes) {
+        (None, _, _) => ("old_copy_unavailable", None),
+        (Some(false), _, _) => ("old_copy_not_kept", None),
+        (Some(true), None, _) => ("held_hash_unavailable", None),
+        (Some(true), Some((first, _)), _) if first != layout_from => ("held_hash_different_range", None),
+        (Some(true), Some(_), None) => ("new_prefix_unreadable", None),
+        (Some(true), Some((_, digest)), Some(bytes)) => {
+            // Holds does not certify either a complete read or completion of
+            // the upload that recorded it. Never use this as byte equality.
+            ("unverified_staging_digest", Some(crate::texture::digest(bytes) == digest))
+        }
+    };
+    Some(slot_history::MipComparison {
+        first_mip, levels: end - first_mip, layout_from, prefix_bytes, visible_bytes,
+        old_read_bytes: old_snapshot.as_ref().map(|read| read.amount),
+        new_read_bytes: new_snapshot.as_ref().map(|read| read.amount),
+        prefix_equal, visible_equal, old_kept_matches,
+        old_host_serial: displayed.map(|copy| copy.serial),
+        old_host_base: displayed.map(|copy| copy.base),
+        held_from, held_prefix_bytes, held_hash_status, held_hash_matches_new,
+    })
+}
+
+struct MipPrefixRead {
+    bytes: Vec<u8>,
+    amount: usize,
+}
+
+impl MipPrefixRead {
+    fn complete(&self) -> Option<&[u8]> {
+        (self.amount == self.bytes.len()).then_some(self.bytes.as_slice())
+    }
+}
+
+fn read_mip_prefix(address: usize, len: usize) -> MipPrefixRead {
+    const PAGE: usize = 4096;
+    let mut bytes = vec![0; len];
+    let mut read = 0;
+    let mut offset = 0;
+    while offset < len {
+        let at = address + offset;
+        let size = (PAGE - at % PAGE).min(len - offset);
+        if crate::host::read_into(at as *const u8, &mut bytes[offset..offset + size]) {
+            read += size;
+        }
+        offset += size;
+    }
+    MipPrefixRead { bytes, amount: read }
+}
+
+/// Compare the BC7 blocks in the SRV's mip range, excluding tiling padding
+/// and unrelated data that may share the prefix's mip tail.
+#[cfg(feature = "diagnostics")]
+fn compare_visible_bc7(
+    layout: &victory_formats::texture::Layout, first: u32, old: &[u8], new: &[u8],
+) -> Option<bool> {
+    let mut old_linear = Vec::new();
+    let mut new_linear = Vec::new();
+    for (mip, level) in layout.mips.iter().enumerate().skip(first as usize) {
+        let row = level.width as usize * 16;
+        let len = row * level.height as usize;
+        old_linear.resize(len, 0);
+        new_linear.resize(len, 0);
+        layout.detile(old, mip as u32, 0, &mut old_linear, row, len).ok()?;
+        layout.detile(new, mip as u32, 0, &mut new_linear, row, len).ok()?;
+        if old_linear != new_linear {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last

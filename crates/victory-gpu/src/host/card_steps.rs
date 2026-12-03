@@ -940,9 +940,18 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
+    with_fill(runs, step, |_, _, _, to| to.clone())
+}
+
+fn with_fill<T>(
+    runs: &[&HostList],
+    step: (usize, usize),
+    inspect: impl FnOnce(&Deferred, usize, usize, &FillTo) -> T,
+) -> Option<T> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
+    let deferred = list.deferred();
+    match deferred.copies.get(step.1)? {
+        Step::Fill(_, src, len, Some(to)) => Some(inspect(&deferred, *src, *len, to)),
         _ => None,
     }
 }
@@ -1190,6 +1199,8 @@ pub(super) struct Taken {
     put_off: Vec<(usize, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
+    #[cfg(feature = "diagnostics")]
+    pub(super) selected_cbv_slots: Vec<crate::capture::dlss::SelectedCbvSlot>,
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -1763,6 +1774,8 @@ impl Host {
         let writes = mode.map(|_| writes_during(runs));
         let mut eligible = 0;
         let mut room = HashMap::default();
+        #[cfg(feature = "diagnostics")]
+        let mut selected_cbv_slots = Vec::new();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1781,6 +1794,8 @@ impl Host {
                     from
                 }
             };
+            #[cfg(feature = "diagnostics")]
+            let mut selected_cbv = None;
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
@@ -1801,7 +1816,22 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match with_fill(runs, steps[i], |_deferred, _guest_src, _guest_len, to| {
+                    #[cfg(feature = "diagnostics")]
+                    if let FillTo::Slot(_, slot) = to
+                        && _deferred.gbuffer_cbv.iter().any(|sample| sample.overlaps(_guest_src, _guest_len))
+                    {
+                        selected_cbv = Some(crate::capture::dlss::SelectedCbvSlot {
+                            list_address: steps[i].0,
+                            step: steps[i].1,
+                            slot: *slot,
+                            guest_src: _guest_src,
+                            len: _guest_len,
+                            gpu_src: src,
+                        });
+                    }
+                    to.clone()
+                }) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
@@ -1835,6 +1865,10 @@ impl Host {
             if !direct {
                 // A constant buffer view must be on 256 bytes in the buffer.
                 read_at[number].slot |= matches!(to, To::Slot(..));
+                #[cfg(feature = "diagnostics")]
+                if let Some(selected) = selected_cbv {
+                    selected_cbv_slots.push(selected);
+                }
             }
             ops.push(Op {
                 from: (from, src),
@@ -2080,6 +2114,8 @@ impl Host {
             cpu,
             put_off: later,
             slots,
+            #[cfg(feature = "diagnostics")]
+            selected_cbv_slots,
         }))
     }
 

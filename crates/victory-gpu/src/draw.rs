@@ -671,6 +671,8 @@ pub(crate) struct State {
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
     user: Vec<u32>,
+    #[cfg(feature = "diagnostics")]
+    skin_heap_base: Option<u32>,
     /// The tables the last bind made afresh for a program the stand-in for
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
@@ -681,6 +683,8 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    #[cfg(feature = "diagnostics")]
+    host_view_heap_id: u64,
     /// The host list (its address) and its epoch the tracking above is valid
     /// for. Another list, or the same list once its `HostList::reset` gave it
     /// a new epoch, has none of what the tracking says bound: a change here
@@ -2823,6 +2827,14 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
+        let resolve_bindings = crate::capture::dlss::resolve_bindings(p, compute);
+        #[cfg(feature = "diagnostics")]
+        let gbuffer_depth = if compute {
+            crate::capture::dlss::before_gbuffer_depth(list, p, self.depth as This)
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
         let mut mark = crate::copystat::stage_mark();
@@ -2848,6 +2860,8 @@ impl State {
         if !self.host_heaps_set || self.host_heaps != self.heaps {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
             let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+            #[cfg(feature = "diagnostics")]
+            let mut view_heap_id = 0;
             for &h in &self.heaps {
                 if h == 0 {
                     continue;
@@ -2858,6 +2872,8 @@ impl State {
                         sampler_heap = Some(host_heap.heap.clone());
                     } else {
                         view_heap = Some(host_heap.heap.clone());
+                        #[cfg(feature = "diagnostics")]
+                        { view_heap_id = host_heap.id(); }
                     }
                 }
             }
@@ -2883,6 +2899,8 @@ impl State {
                 // SAFETY: an open list and shader-visible heaps.
                 unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
             }
+            #[cfg(feature = "diagnostics")]
+            { self.host_view_heap_id = view_heap_id; }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
@@ -2933,8 +2951,20 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("bind.heaps_root_pso", &mut mark);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.skin_heap_base = None;
+        }
         for stage in &p.stages {
             let t = stage.translated();
+            #[cfg(feature = "diagnostics")]
+            if compute && stage.shader.hash.as_str() == "24f989b98dcb03f0" {
+                let keep_stores = crate::switch::on("VICTORY_DIAG_SKIN_KEEP_STORES");
+                let writeback = crate::switch::on("VICTORY_DIAG_SKIN_WRITEBACK");
+                if keep_stores || writeback {
+                    self.keep_skin_output(stage, keep_stores, writeback);
+                }
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -3020,6 +3050,11 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 {
+                    if stage.shader.hash.as_str() == crate::capture::dlss::CBV_MESH
+                        && crate::switch::on("VICTORY_DLSS_CAPTURE_SKIN_BANKS")
+                    {
+                        self.skin_heap_base = values.get(8).copied();
+                    }
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -3233,6 +3268,14 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("bind.roots", &mut mark);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = gbuffer_depth {
+            crate::capture::dlss::copy_gbuffer_depth(list, probe);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(bindings) = resolve_bindings {
+            bindings.copy_before_dispatch(list);
         }
         true
     }
@@ -5835,7 +5878,7 @@ impl State {
                         // SAFETY: an open list with the pipeline bound and a grid within host limits.
                         unsafe { l6.DispatchMesh(x, y, z) };
                     }
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This), Some(list));
                     self.mesh_scissor(list, false);
                     self.finish_depth_writes(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6539,7 +6582,7 @@ impl State {
             if count == 3 && instances == 1 {
                 self.record_framegen_camera(list);
             }
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(crate::pipeline::host_pipeline(self.pipeline as This), Some(list));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6719,7 +6762,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(crate::pipeline::host_pipeline(self.pipeline as This), Some(list));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6826,9 +6869,179 @@ impl State {
         Some(a)
     }
 
+    /// Confirms that the guest targets still name the two actual host RTVs.
+    #[cfg(feature = "diagnostics")]
+    fn early_rtv_bindings(&self) -> Option<(
+        [std::sync::Arc<crate::resource::HostTexture>; 2],
+        [Option<&D3D12_RENDER_TARGET_VIEW_DESC>; 2],
+    )> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        let bound = self.host_targets.as_ref()?;
+        let (Some(bound_rt0), rt0_view) = bound.colour.first()? else { return None };
+        let (Some(bound_rt1), rt1_view) = bound.colour.get(1)? else { return None };
+        let raw_rt0 = *self.targets.first()? as This;
+        let raw_rt1 = *self.targets.get(1)? as This;
+        let rt0 = crate::resource::made_copy(raw_rt0)?;
+        let rt1 = crate::resource::made_copy(raw_rt1)?;
+        if rt0.texture.as_raw() != bound_rt0.as_raw() || rt1.texture.as_raw() != bound_rt1.as_raw()
+            || rt0.serial == rt1.serial || crate::resource::is_aliased(raw_rt1)
+        {
+            return None;
+        }
+        if rt1_view.as_ref().is_some_and(|view| {
+            view.Format != DXGI_FORMAT_R8G8B8A8_UNORM || !Self::rtv_uses_subresource_zero(view)
+        }) {
+            return None;
+        }
+        Some(([rt0, rt1], [rt0_view.as_ref(), rt1_view.as_ref()]))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn rtv_uses_subresource_zero(view: &D3D12_RENDER_TARGET_VIEW_DESC) -> bool {
+        if view.ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D {
+            return false;
+        }
+        // SAFETY: the RTV dimension identifies this union member.
+        let plane = unsafe { view.Anonymous.Texture2D };
+        plane.MipSlice == 0 && plane.PlaneSlice == 0
+    }
+
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
-    fn drew(&mut self, p: Option<&HostPipeline>) {
+    fn drew(&mut self, p: Option<&HostPipeline>, _list: Option<&HostList>) {
+        #[cfg(feature = "diagnostics")]
+        self.note_gbuffer_draw(p, _list, false, None);
+        self.draw_bookkeeping(p);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn keep_skin_output(&self, compute: &crate::pipeline::host::Stage, keep_stores: bool, writeback: bool) {
+        // The recorded skinning program stores packed vertices through RAW
+        // UAV [4]+25. Resolve the real guest view before table refreshes.
+        // This experiment does not select the alternate output at [4]+24.
+        let Some(word) = compute.translated().host.user_data.iter().find(|word| word.index == 4 && word.root == RootType::Table) else {
+            return;
+        };
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(word.slot)) else { return };
+        let Some(handle) = table.checked_add(25 * 32) else { return };
+        let Some(heap) = self.heap_of(table) else { return };
+        if heap.index(handle).is_none() {
+            return;
+        }
+        let Some(view @ (View::Unordered(..) | View::Placed(true, ..))) = crate::descriptor::view(handle) else { return };
+        let Some((copy, guest, len)) = crate::descriptor::host::buffer_copy(&view) else { return };
+        if keep_stores && copy.carded() && !copy.stores_kept() {
+            copy.keep_stores();
+            tracing::info!(
+                shadow = copy.id(), guest = format_args!("{guest:#x}"), len,
+                "skinning buffer uses changed-word uploads (VICTORY_DIAG_SKIN_KEEP_STORES)"
+            );
+        }
+        if writeback && copy.require_skin_writeback() {
+            let (_, bytes) = copy.span();
+            tracing::info!(
+                shadow = copy.id(), guest = format_args!("{guest:#x}"), bytes, view_bytes = len,
+                "skinning buffer keeps WC copy-back (VICTORY_DIAG_SKIN_WRITEBACK)"
+            );
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_skin_banks(&self, sample: &mut crate::capture::dlss::CbvSample, mesh: &crate::pipeline::host::Stage) {
+        use crate::capture::dlss::SkinBank;
+        const OFFSETS: [u64; 6] = [0xf2188, 0xf2358, 0xfa2f8, 0xfa308, 0xfa318, 0x1037f8];
+        let Some(word) = mesh.translated().host.user_data.iter().find(|word| word.index == 8 && word.root == RootType::Table) else {
+            return;
+        };
+        let Some(&Root::Table(table)) = self.roots_ref(false).get(usize::from(word.slot)) else { return };
+        let Some(heap) = self.heap_of(table) else { return };
+        let Some(host) = heap.host() else { return };
+        let Some(base_index) = heap.index(table) else { return };
+        let Some(host_base) = self.skin_heap_base else { return };
+        for bank in [33, 84] {
+            // The exact mesh shader reads table byte offset plus bank * 32,
+            // then shifts by five and clamps the shader-visible heap index.
+            let index = (host_base.wrapping_add(bank * 32) >> 5).min(999_999);
+            let guest_index = base_index + bank;
+            let guest_range = heap.handle(guest_index).and_then(crate::descriptor::view)
+                .as_ref().and_then(crate::descriptor::host::buffer_range);
+            let shown = host.shown(index);
+            let (mut shadow, mut guest_words) = (None, Vec::new());
+            if let Some((base, len)) = guest_range {
+                if let Some(buffer) = &shown {
+                    shadow = crate::shadow::peek_overlapping(base, 1).into_iter()
+                        .find(|copy| copy.buffer.as_raw() == buffer.as_raw())
+                        .map(|copy| (copy.id(), copy.carded(), copy.written(), copy.stores_kept()));
+                }
+                for offset in OFFSETS.into_iter().filter(|offset| offset + 4 <= len) {
+                    let mut raw = [0; 4];
+                    let value = base.checked_add(offset)
+                        .filter(|&address| crate::host::read_into(address as *const u8, &mut raw))
+                        .map(|_| u32::from_le_bytes(raw));
+                    guest_words.push((offset, value));
+                }
+            }
+            sample.skin_bank(SkinBank {
+                bank, root: word.slot, index, guest_index, heap_id: host.id(), guest_range,
+                // SAFETY: the retained buffer is the native SRV backing in this host slot.
+                host_buffer: shown.map(|buffer| unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) }),
+                shadow, guest_words,
+            });
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn note_gbuffer_draw(
+        &self,
+        p: Option<&HostPipeline>,
+        list: Option<&HostList>,
+        native_mesh_indirect: bool,
+        third_draw: Option<Box<crate::capture::dlss::ThirdDrawSample>>,
+    ) {
+        if let Some(p) = p {
+            use crate::capture::dlss;
+            dlss::note_skin_targets(p, &self.targets, self.depth as This);
+            if let Some(list) = list && let Some(mut sample) = dlss::cbv_sample(p, &self.targets) {
+                if (dlss::early_rt1_enabled() || dlss::third_draw_enabled())
+                    && let Some((targets, _)) = self.early_rtv_bindings()
+                {
+                    sample.note_early_rtvs(targets.each_ref().map(|target| target.serial));
+                }
+                if native_mesh_indirect {
+                    sample.note_native_mesh_indirect();
+                }
+                let roots = self.roots_ref(false);
+                for stage in &p.stages {
+                    let label = match stage.shader.hash.as_str() {
+                        dlss::CBV_MESH => "mesh",
+                        dlss::CBV_PIXEL => "pixel",
+                        _ => continue,
+                    };
+                    if label == "mesh" && third_draw.is_some() && crate::switch::on("VICTORY_DLSS_CAPTURE_SKIN_BANKS") {
+                        self.note_skin_banks(&mut sample, stage);
+                    }
+                    // Same guest descriptor lookup as the draw listing. A
+                    // CBV that points at host scratch cannot give us its address.
+                    for u in stage
+                        .translated()
+                        .used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table)
+                    {
+                        let Some(Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some(View::Constant(src, len)) = crate::descriptor::view(handle) {
+                            sample.binding(label, u.slot, u.table_offset_dwords, src, len);
+                        }
+                    }
+                }
+                list.keep_gbuffer_cbv(sample, third_draw);
+            }
+        }
+    }
+
+    fn draw_bookkeeping(&mut self, p: Option<&HostPipeline>) {
         if crate::barstat::on() {
             self.bar.other_work();
         }
@@ -7089,7 +7302,7 @@ impl State {
             if ran {
                 #[cfg(feature = "diagnostics")]
                 list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
-                self.drew(Some(p));
+                self.drew(Some(p), Some(list));
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
                 why("no mesh launch budget");
@@ -7244,6 +7457,8 @@ impl State {
         merge::count(verdict, joined);
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);
+        #[cfg(feature = "diagnostics")]
+        let (mut native_mesh_indirect, mut third_draw) = (false, None);
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -7289,6 +7504,51 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let counter = counter.as_ref().map(|(s, address)| (&s.buffer, s.offset(*address)));
+                #[cfg(feature = "diagnostics")]
+                let probe = {
+                    use crate::capture::dlss;
+                    if kind == MESH && dlss::third_draw_enabled() && dlss::cbv_mesh_pipeline(p) {
+                        list.note_gbuffer_native_mesh().and_then(|prefix| {
+                            let (targets, views) = self.early_rtv_bindings()?;
+                            if crate::resource::is_aliased(*self.targets.first()? as This)
+                                || views[0].is_some_and(|view| !Self::rtv_uses_subresource_zero(view))
+                            {
+                                return None;
+                            }
+                            // SAFETY: both objects are live D3D12 buffers used by the call below.
+                            let gpu_va = unsafe { bounded.GetGPUVirtualAddress() }.checked_add(at)?;
+                            let counter_va = match counter {
+                                Some((buffer, offset)) => {
+                                    Some((unsafe { buffer.GetGPUVirtualAddress() }.checked_add(offset)?, offset))
+                                }
+                                None => None,
+                            };
+                            let args = dlss::ThirdDrawArguments {
+                                max_count: max, stride, scratch_step: step, offset: at, gpu_va, counter: counter_va,
+                                guest: arguments, guest_count: count, clamped,
+                                view_heap_id: self.host_view_heap_id,
+                            };
+                            dlss::copy_before_third_draw(list, prefix, targets, views.map(|v| v.map(|d| d.Format.0)), args)
+                        })
+                    } else {
+                        None
+                    }
+                };
+                #[cfg(feature = "diagnostics")]
+                let depth_always = probe.as_ref().filter(|sample| sample.is_third())
+                    .and(p.early_skin_depth_always.as_ref()).and_then(|variant| {
+                    // This call can use the plain PSO of a launch pipeline.
+                    // A different bound PSO (such as a masked one) is not eligible.
+                    let original = p.launch.as_ref().map_or(&p.pso, |(_, plain)| plain);
+                    (self.host_pipeline == original.as_raw() as usize).then_some((original, variant))
+                });
+                #[cfg(feature = "diagnostics")]
+                if let Some((_, variant)) = depth_always {
+                    list.keep(variant);
+                    // SAFETY: this open list already has the variant's root signature bound.
+                    unsafe { list.list.SetPipelineState(variant) };
+                }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -7297,10 +7557,23 @@ impl State {
                         max,
                         &bounded,
                         at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        counter.map(|(buffer, _)| buffer),
+                        counter.map_or(0, |(_, offset)| offset),
                     )
                 };
+                #[cfg(feature = "diagnostics")]
+                {
+                    if let Some((original, _)) = depth_always {
+                        // SAFETY: the original PSO remains live. Restore it before
+                        // recording anything else, so State's tracking stays valid.
+                        unsafe { list.list.SetPipelineState(original) };
+                    }
+                    native_mesh_indirect = kind == MESH;
+                    third_draw = probe.and_then(|probe| {
+                        let batch_scratch = self.batch.as_ref().is_some_and(|batch| batch.scratch.as_raw() == bounded.as_raw());
+                        probe.copy_after(list, depth_always.is_some(), &bounded, batch_scratch)
+                    });
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -7326,7 +7599,9 @@ impl State {
             }
             self.buffers_written();
         } else {
-            self.drew(Some(p));
+            #[cfg(feature = "diagnostics")]
+            self.note_gbuffer_draw(Some(p), Some(list), native_mesh_indirect, third_draw);
+            self.draw_bookkeeping(Some(p));
         }
         // The stand-in for reflections after the program that gives rays
         // that found nothing the sky (`crate::ambient`, `Role::Miss`): the
@@ -7413,7 +7688,7 @@ mod thread_tests {
         state.buffers_written();
         state.title_barrier(true);
         assert!(!state.mesh_arguments_need_barrier());
-        state.drew(None); // Unknown graphics writer.
+        state.drew(None, None); // Unknown graphics writer.
         assert!(state.mesh_arguments_need_barrier());
     }
 
@@ -8017,6 +8292,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // Unordered access to a depth texture is its colour twin's.
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+                #[cfg(feature = "diagnostics")]
+                crate::capture::dlss::resolve_uav(*resource as This);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::stage("rd.uav", &mut mark);

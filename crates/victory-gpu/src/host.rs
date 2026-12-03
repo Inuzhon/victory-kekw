@@ -4605,6 +4605,24 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    #[cfg(feature = "diagnostics")]
+    dlss_capture: Vec<crate::capture::dlss::Pair>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_capture: Vec<crate::capture::dlss::GBufferSample>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_depth: Option<crate::capture::dlss::DepthSample>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_pre_resolve: Option<crate::capture::dlss::PreResolveSample>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_pre_resolve_attempted: bool,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_cbv: Vec<crate::capture::dlss::CbvSample>,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_early_alias: bool,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_native_mesh_calls: u32,
+    #[cfg(feature = "diagnostics")]
+    gbuffer_third_draw: Option<Box<crate::capture::dlss::ThirdDrawSample>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4675,6 +4693,18 @@ impl Deferred {
         self.backs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.dlss_capture.clear();
+            self.gbuffer_capture.clear();
+            self.gbuffer_depth = None;
+            self.gbuffer_pre_resolve = None;
+            self.gbuffer_pre_resolve_attempted = false;
+            self.gbuffer_cbv.clear();
+            self.gbuffer_early_alias = false;
+            self.gbuffer_native_mesh_calls = 0;
+            self.gbuffer_third_draw = None;
+        }
         self.budget_zeroed = false;
         self.indirect_readable = 0;
         self.framegen_camera = Default::default();
@@ -7646,6 +7676,32 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let (dlss, gbuffer, depth, pre_resolve, third_draw) = {
+            let mut deferred = list.deferred();
+            (
+                std::mem::take(&mut deferred.dlss_capture),
+                std::mem::take(&mut deferred.gbuffer_capture),
+                deferred.gbuffer_depth.take(),
+                deferred.gbuffer_pre_resolve.take(),
+                deferred.gbuffer_third_draw.take(),
+            )
+        };
+        for pair in dlss {
+            crate::capture::dlss::finished(pair);
+        }
+        crate::capture::dlss::finished_gbuffer(gbuffer);
+        if let Some(sample) = depth {
+            crate::capture::dlss::finished_gbuffer_depth(sample);
+        }
+        if let Some(sample) = pre_resolve {
+            crate::capture::dlss::finished_gbuffer_pre_resolve(sample);
+        }
+        if let Some(sample) = third_draw {
+            crate::capture::dlss::finished_third_draw(*sample);
+        }
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -10279,6 +10335,37 @@ impl Host {
         // them so, the waking overlapping the asking below.
         let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::dlss::gbuffer_enabled() {
+            let queue = self.queue.as_raw() as usize;
+            let selected_cbv_slots = own.as_ref().map(|plan| plan.selected_cbv_slots.as_slice()).unwrap_or_default();
+            for (list, run) in runs.iter().enumerate() {
+                let order = crate::capture::dlss::Submission { number: this_submission, list, queue };
+                let mut deferred = run.deferred();
+                for pair in &mut deferred.dlss_capture {
+                    pair.submitted(order);
+                }
+                for sample in &mut deferred.gbuffer_capture {
+                    sample.submitted(order);
+                }
+                if let Some(sample) = &mut deferred.gbuffer_depth {
+                    sample.submitted(order);
+                }
+                if let Some(sample) = &mut deferred.gbuffer_pre_resolve {
+                    sample.submitted(order);
+                }
+                if deferred.gbuffer_native_mesh_calls == 3 && deferred.gbuffer_third_draw.is_some() {
+                    let mark = crate::capture::dlss::early_rt1_mark(&deferred.gbuffer_cbv);
+                    if let Some(sample) = &mut deferred.gbuffer_third_draw {
+                        sample.submitted(order, mark);
+                    }
+                }
+                for sample in &deferred.gbuffer_cbv {
+                    sample.submitted(order);
+                    sample.selected_slots(order, std::ptr::from_ref(*run) as usize, selected_cbv_slots);
+                }
+            }
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11166,6 +11253,8 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
+        #[cfg(feature = "diagnostics")]
+        crate::capture::dlss::copy_early_rt1_at_close(self);
         if crate::query::enabled() {
             self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
         }
@@ -12775,6 +12864,117 @@ impl HostList {
 
     pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
         self.deferred().fg_snapshots.push(snapshot);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_dlss_capture(&self, pair: crate::capture::dlss::Pair) {
+        self.deferred().dlss_capture.push(pair);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn gbuffer_captures(&self) -> usize {
+        self.deferred().gbuffer_capture.len()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn matches_gbuffer_start(&self, burst: usize, serials: [u64; 2]) -> bool {
+        self.deferred().gbuffer_capture.first().is_some_and(|sample| sample.same_group(burst, serials))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_gbuffer_capture(&self, sample: crate::capture::dlss::GBufferSample) {
+        self.deferred().gbuffer_capture.push(sample);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn has_gbuffer_depth(&self) -> bool {
+        self.deferred().gbuffer_depth.is_some()
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_gbuffer_depth(&self, sample: crate::capture::dlss::DepthSample) {
+        self.deferred().gbuffer_depth = Some(sample);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_gbuffer_pre_resolve(&self) -> bool {
+        !std::mem::replace(&mut self.deferred().gbuffer_pre_resolve_attempted, true)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_gbuffer_pre_resolve(&self, sample: crate::capture::dlss::PreResolveSample) {
+        self.deferred().gbuffer_pre_resolve = Some(sample);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_gbuffer_cbv(
+        &self,
+        sample: crate::capture::dlss::CbvSample,
+        third_draw: Option<Box<crate::capture::dlss::ThirdDrawSample>>,
+    ) {
+        let mut deferred = self.deferred();
+        if let Some(third_draw) = third_draw.and_then(|draw| draw.confirmed(&sample)) {
+            deferred.gbuffer_third_draw = Some(third_draw);
+        }
+        deferred.gbuffer_cbv.push(sample);
+    }
+
+    /// Counts only the immediate native ExecuteIndirect calls of the
+    /// selected pipeline, across this recording of the list.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_gbuffer_native_mesh(&self) -> Option<crate::capture::dlss::ThirdDrawPrefix> {
+        use crate::capture::dlss;
+
+        let ordinal = dlss::native_draw_ordinal()?;
+        let mut deferred = self.deferred();
+        deferred.gbuffer_native_mesh_calls = deferred.gbuffer_native_mesh_calls.saturating_add(1);
+        if deferred.gbuffer_native_mesh_calls as usize != ordinal || deferred.gbuffer_early_alias {
+            return None;
+        }
+        let prefix = dlss::third_draw_prefix(&deferred.gbuffer_cbv, ordinal)?;
+        if deferred.copies.iter().any(|step| matches!(step, Step::Placed(_))) {
+            return None;
+        }
+        Some(prefix)
+    }
+
+    /// An explicit aliasing barrier can invalidate assumptions made from the
+    /// ordinary texture state table.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_early_rt_alias(&self) {
+        use crate::capture::dlss;
+        if dlss::early_rt1_enabled() || dlss::third_draw_enabled() {
+            self.deferred().gbuffer_early_alias = true;
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn early_rt1_at_close(
+        &self,
+    ) -> Option<(crate::capture::dlss::EarlyRt1Mark, std::sync::Arc<crate::resource::HostTexture>)> {
+        let mark = {
+            let deferred = self.deferred();
+            let mark = crate::capture::dlss::early_rt1_mark(&deferred.gbuffer_cbv)?;
+            if deferred.gbuffer_early_alias || deferred.gbuffer_pre_resolve.is_some()
+                || deferred.copies.iter().any(|step| matches!(step, Step::Placed(_)))
+            {
+                return None;
+            }
+            mark
+        };
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, _, texture) = states.values().find(|(_, state, texture)| {
+            texture.serial == mark.rt1_serial && *state == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32
+        })?;
+        Some((mark, texture.clone()))
+    }
+
+    /// State of a texture already seen by this list, without using the
+    /// state left by another recorded or submitted list.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn recorded_texture_state(&self, texture: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        let key = std::sync::Arc::as_ptr(texture) as usize;
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, current, _)| *current)
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -17212,6 +17412,8 @@ impl Host {
                 video,
             );
             let called = crate::streamline::present_called(&presenting);
+            #[cfg(feature = "diagnostics")]
+            crate::capture::dlss::present_boundary(frame, STARTED.load(Ordering::Acquire), self.queue.as_raw() as usize);
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)

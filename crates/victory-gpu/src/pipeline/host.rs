@@ -454,6 +454,8 @@ pub(crate) struct HostPipeline {
     /// Launch roots and the ordinary mesh PSO, both using the same root signature.
     pub(crate) launch: Option<([u32; 3], ID3D12PipelineState)>,
     pub(crate) pso: ID3D12PipelineState,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) early_skin_depth_always: Option<ID3D12PipelineState>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -748,6 +750,8 @@ impl HostPipeline {
                 mesh: false,
                 launch: None,
                 pso,
+                #[cfg(feature = "diagnostics")]
+                early_skin_depth_always: None,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -812,14 +816,49 @@ impl HostPipeline {
                     ps = bytecode(&shader.dxil);
                 }
             }
-            let name = super::library::name(
-                "mesh triangles with AS subobject",
-                &root_blob,
-                &[&code_bytes(&ms), &code_bytes(&ps)],
-                &state,
-            );
             let none = D3D12_SHADER_BYTECODE::default();
-            let pso = match mesh_pipeline(&host.device, &root, [none, ms, ps], g, depth_bounds, &name) {
+            let make_mesh = |mesh, pixel| {
+                let name = super::library::name(
+                    "mesh triangles with AS subobject",
+                    &root_blob,
+                    &[&code_bytes(&mesh), &code_bytes(&pixel)],
+                    &state,
+                );
+                mesh_pipeline(&host.device, &root, [none, mesh, pixel], g, depth_bounds, &name)
+            };
+            #[cfg(feature = "diagnostics")]
+            let early_skin = mesh_shader.hash == crate::capture::dlss::CBV_MESH
+                && stages.get(1).is_some_and(|(shader, _)| shader.hash == crate::capture::dlss::CBV_PIXEL);
+            #[cfg(feature = "diagnostics")]
+            let marked = early_skin
+                .then(|| early_skin_normal_probe(&ms, &ps))
+                .flatten()
+                .and_then(|(mesh, pixel)| {
+                    let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    };
+                    let replacement_mesh = mesh.map_or(ms, bytecode);
+                    let replacement_pixel = bytecode(pixel);
+                    match make_mesh(replacement_mesh, replacement_pixel) {
+                        Ok(pso) => {
+                            ms = replacement_mesh;
+                            ps = replacement_pixel;
+                            if let Some(bytes) = mesh {
+                                tracing::info!(hash = %blake3::hash(bytes), "early skin normal probe: marked mesh shader accepted");
+                            }
+                            tracing::info!(hash = %blake3::hash(pixel), "early skin normal probe: marked pixel shader accepted");
+                            Some(pso)
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "early skin normal probe: marked pipeline refused; using the original");
+                            None
+                        }
+                    }
+                });
+            #[cfg(not(feature = "diagnostics"))]
+            let marked = None;
+            let pso = match marked.map_or_else(|| make_mesh(ms, ps), Ok) {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
@@ -827,6 +866,31 @@ impl HostPipeline {
                     super::refused::failed("mesh", shaders, &e, &dxils, driver_oom.as_deref_mut());
                     return None;
                 }
+            };
+            #[cfg(feature = "diagnostics")]
+            let early_skin_depth_always = if early_skin && g.depth.DepthEnable.as_bool()
+                && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_GREATER_EQUAL && early_skin_depth_always_enabled()
+            {
+                let mut always = g.clone();
+                always.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                let name = super::library::name(
+                    "mesh triangles with depth always probe",
+                    &root_blob,
+                    &[&code_bytes(&ms), &code_bytes(&ps)],
+                    &always.describe(),
+                );
+                match mesh_pipeline(&host.device, &root, [none, ms, ps], &always, depth_bounds, &name) {
+                    Ok(variant) => {
+                        tracing::info!(?shaders, "early skin depth probe: ALWAYS pipeline ready");
+                        Some(variant)
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "early skin depth probe: ALWAYS pipeline refused");
+                        None
+                    }
+                }
+            } else {
+                None
             };
             let launched = launch_roots.and_then(|roots| {
                 let name = super::library::name(
@@ -855,6 +919,8 @@ impl HostPipeline {
                 mesh: true,
                 launch,
                 pso,
+                #[cfg(feature = "diagnostics")]
+                early_skin_depth_always,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -983,6 +1049,8 @@ impl HostPipeline {
             mesh: false,
             launch: None,
             pso,
+            #[cfg(feature = "diagnostics")]
+            early_skin_depth_always: None,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
@@ -1199,7 +1267,96 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
+#[cfg(feature = "diagnostics")]
+fn early_skin_depth_always_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if !crate::switch::on("VICTORY_DIAG_EARLY_SKIN_DEPTH_ALWAYS") || !crate::capture::dlss::third_draw_enabled() {
+            return false;
+        }
+        if std::env::var_os("VICTORY_DIAG_EARLY_NORMAL_SHADER").is_some() {
+            tracing::warn!("early skin depth probe requires the original shaders; shader replacement is configured");
+            return false;
+        }
+        true
+    })
+}
+
+/// A GPU-only marker for the exact linked shaders. Both stages must match
+/// their full reference bytes when the probe carries a mesh replacement.
+#[cfg(feature = "diagnostics")]
+fn early_skin_normal_probe(
+    mesh_code: &D3D12_SHADER_BYTECODE, pixel_code: &D3D12_SHADER_BYTECODE,
+) -> Option<(Option<&'static [u8]>, &'static [u8])> {
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    struct Pair {
+        baseline: Vec<u8>,
+        marked: Vec<u8>,
+    }
+
+    struct Probe {
+        directory: PathBuf,
+        mesh: Option<Pair>,
+        pixel: Pair,
+    }
+
+    fn read_blob(path: &Path) -> std::io::Result<Vec<u8>> {
+        const LIMIT: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT || !bytes.starts_with(b"DXBC") {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "expected a bounded DXIL container"));
+        }
+        Ok(bytes)
+    }
+
+    fn read_pair(directory: &Path, baseline: &str, marked: &str) -> std::io::Result<Pair> {
+        Ok(Pair {
+            baseline: read_blob(&directory.join(baseline))?,
+            marked: read_blob(&directory.join(marked))?,
+        })
+    }
+
+    fn exact(stage: &str, code: &D3D12_SHADER_BYTECODE, pair: &Pair, directory: &Path) -> bool {
+        let original = code_bytes(code);
+        let hash = blake3::hash(&original);
+        if original == pair.baseline {
+            tracing::info!(%stage, %hash, "early skin normal probe: effective shader matches the reference");
+            return true;
+        }
+        let path = directory.join(format!("effective-{stage}-{hash}.dxil"));
+        let copied = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .and_then(|mut file| file.write_all(&original));
+        if let Err(error) = copied && error.kind() != std::io::ErrorKind::AlreadyExists {
+            tracing::warn!(%error, %stage, %hash, "early skin normal probe: reference differs and the effective shader could not be saved");
+        } else {
+            tracing::info!(%stage, %hash, path = %path.display(), "early skin normal probe: reference differs; using the effective shader");
+        }
+        false
+    }
+
+    static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
+    let probe = PROBE.get_or_init(|| {
+        let directory = PathBuf::from(std::env::var_os("VICTORY_DIAG_EARLY_NORMAL_SHADER")?);
+        let result = (|| {
+            let pixel = read_pair(&directory, "baseline.dxil", "marked.dxil")?;
+            let mesh = if directory.join("baseline-ms.dxil").try_exists()? || directory.join("marked-ms.dxil").try_exists()? {
+                Some(read_pair(&directory, "baseline-ms.dxil", "marked-ms.dxil")?)
+            } else {
+                None
+            };
+            Ok::<_, std::io::Error>(Probe { directory, mesh, pixel })
+        })();
+        result.inspect_err(|error| tracing::warn!(%error, "early skin normal probe: could not read the shader pair")).ok()
+    }).as_ref()?;
+    let pixel_matches = exact("pixel", pixel_code, &probe.pixel, &probe.directory);
+    let mesh_matches = probe.mesh.as_ref().is_none_or(|pair| exact("mesh", mesh_code, pair, &probe.directory));
+    (pixel_matches && mesh_matches).then_some((probe.mesh.as_ref().map(|pair| pair.marked.as_slice()), probe.pixel.marked.as_slice()))
+}
+
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();

@@ -5518,6 +5518,43 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(*found as This)
 }
 
+/// Looks up the current copy without making it, marking it used, or waiting
+/// for a texture allocation or remap on the descriptor-writing thread.
+#[cfg(windows)]
+pub(crate) fn try_placed_copy(address: u64, desc: &[u32; 14]) -> Option<std::sync::Arc<HostTexture>> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let map = PLACED_TEXTURES.try_lock().ok()?;
+    let &found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    let made = resource(found as This).host.made.try_lock().ok()?;
+    made.as_ref().map(|(copy, _)| std::sync::Arc::clone(copy))
+}
+
+/// The console layout of the BC7 texture shape measured by the descriptor
+/// history probe and tested by the visible-mip keep experiment.
+#[cfg(windows)]
+pub(crate) fn moved_bc7_layout(words: &[u32; 14]) -> Option<texture::Layout> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
+    };
+
+    // SAFETY: the placement record holds 56 bytes of ResourceDesc.
+    let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 || desc.width != 512 || desc.height != 1024
+        || desc.depth_or_array_size != 1 || desc.mip_levels != 8 || desc.sample_count > 1
+        || ![DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB]
+            .iter().any(|format| format.0 as u32 == pc_format(desc.format))
+    {
+        return None;
+    }
+    let placement = texture_layout(&desc)?;
+    let [plane] = placement.planes.as_slice() else { return None };
+    let layout = &plane.layout;
+    (layout.slices == 1 && layout.mips.len() == 8 && !layout.desc.swizzle.xor()).then(|| layout.clone())
+}
+
 /// From which level on the title texture's host copy was filled, and from
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
