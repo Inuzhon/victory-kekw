@@ -581,6 +581,9 @@ struct Lower<'a> {
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
+    /// The scalar operation being lowered computes the number of a mask it writes, asked for
+    /// by [`Self::mask_number`]; it is not lowered as one otherwise.
+    number_of_mask: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: HashMap<Value, (V, V)>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
@@ -1840,6 +1843,7 @@ impl<'a> Lower<'a> {
                 _ => MaskData::None,
             },
             mask_ok: false,
+            number_of_mask: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
             def_block: p
@@ -4078,6 +4082,11 @@ impl<'a> Lower<'a> {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
+            // A mask a scalar operation writes is the number that operation computes, whatever
+            // lanes it holds outside EXEC: its operands' numbers, combined as it does.
+            if let Some(x) = self.mask_number(v)? {
+                return Ok(x);
+            }
             return Err(MASK_ELSEWHERE);
         }
         let (x, y) = match self.ballots.get(&lo) {
@@ -4121,6 +4130,72 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// The number of the mask value `v`, where the ballot at its writing block cannot give it
+    /// ([`MASK_ELSEWHERE`]): the mask holds lanes outside EXEC there. A scalar operation
+    /// computes a number whatever lanes its operands stand for, so the instruction writing `v`
+    /// is lowered as one, in the block that writes it; a join is the join of its arguments'
+    /// numbers, which `fill_phis` makes once the phi is read (the masks among them by their
+    /// own ballots). `None` where no such number is to be had, and the refusal stays.
+    fn mask_number(&mut self, v: Value) -> Result<Option<V>, Why> {
+        if self.phi_at.contains_key(&v) {
+            self.read_phis.insert(v);
+            return Ok(match self.vals.get(&v) {
+                Some(&Val::I32(x)) => Some(x),
+                _ => None,
+            });
+        }
+        let Some(&b) = self.def_block.get(&v) else {
+            return Ok(None);
+        };
+        let Some(inst) = self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == v))
+        else {
+            return Ok(None);
+        };
+        // The operations the structuriser follows as masks, and the move of one. What else
+        // writes a mask (a compare, a saveexec, a load) is left to the ballot.
+        if !matches!(inst.fields, Fields::Sop { .. })
+            || !matches!(
+                inst.name(),
+                "s_mov_b32"
+                    | "s_not_b32"
+                    | "s_and_b32"
+                    | "s_or_b32"
+                    | "s_xor_b32"
+                    | "s_andn2_b32"
+                    | "s_orn2_b32"
+                    | "s_nand_b32"
+                    | "s_nor_b32"
+                    | "s_xnor_b32"
+            )
+        {
+            return Ok(None);
+        }
+        if let Some(&Val::I32(x)) = self.vals.get(&v) {
+            return Ok(Some(x));
+        }
+        let at = if b == self.cur_ir {
+            self.cur
+        } else {
+            match self.tail[b] {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        };
+        let here = std::mem::replace(&mut self.cur, at);
+        self.number_of_mask = true;
+        let r = self.sop(inst);
+        self.number_of_mask = false;
+        self.cur = here;
+        // (an operand's own refusal is this value's: `None`)
+        Ok(match (r, self.vals.get(&v)) {
+            (Ok(()), Some(&Val::I32(x))) => Some(x),
+            _ => None,
+        })
     }
 
     // ---- operands ----
@@ -7050,7 +7125,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() || (self.is_mask(lo) && !self.number_of_mask) {
             return Err(LANE_MASK);
         }
         if matches!(
