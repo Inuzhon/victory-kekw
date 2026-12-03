@@ -703,6 +703,9 @@ pub fn diagnose_gs_container(container: &[u8]) -> Result<(), ShaderError> {
         }
     }
     let dxil = c.part(FourCC::DXIL).ok_or(ShaderError::Malformed("no DXIL"))?;
+    let at = std::env::var("VICTORY_PROBE_AT")
+        .ok()
+        .and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok());
     for n in crate::native_programs(dxil.data)? {
         println!(
             "program {:?} wave64 {} vgprs {} layout {} used {} io {:?}",
@@ -713,16 +716,30 @@ pub fn diagnose_gs_container(container: &[u8]) -> Result<(), ShaderError> {
             n.used.len(),
             n.io
         );
+        let p = crate::spill::build(&n)?;
+        if let Some(at) = at {
+            for b in &p.blocks {
+                let first = b.insts.first().map(|i| i.machine.offset).unwrap_or(0);
+                let last = b.insts.last().map(|i| i.machine.offset).unwrap_or(0);
+                if at < first || at > last {
+                    continue;
+                }
+                println!("block at {first:#x}..={last:#x} preds {:?} exit {:?}", b.preds, b.exit);
+                for i in &b.insts {
+                    let name = i.machine.name().unwrap_or("?");
+                    let reads = i.reads.iter().map(|(r, v)| format!("{r:?}={}", v.0)).collect::<Vec<_>>().join(" ");
+                    let writes = i.writes.iter().map(|(r, v)| format!("{r:?}={}", v.0)).collect::<Vec<_>>().join(" ");
+                    println!("  {:#x} {name} {reads} -> {writes}", i.machine.offset);
+                }
+                println!("  phis {:?}", b.phis);
+            }
+        }
         if n.stage != HwStage::Gs {
             continue;
         }
-        let p = crate::spill::build(&n)?;
-        println!("{p:#?}");
+        println!("inputs {:?}", p.inputs.len());
         let st = structure::structure(&p);
         println!("structure {:?}", st.is_ok());
-        if let Ok(st) = &st {
-            println!("{st:#?}");
-        }
         let res = resource::track(&p, &n.layout, n.stage, st.as_ref().ok());
         println!("resources {res:?}");
     }
