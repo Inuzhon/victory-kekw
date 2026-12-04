@@ -28,6 +28,17 @@ fn latched(vk: u8) -> bool {
     LATCHED.load(Relaxed) & (1 << vk) != 0
 }
 
+fn held_with_async_state(vk: u8, async_down: bool) -> bool {
+    async_down || (is_mouse_button(vk) && latched(vk))
+}
+
+/// Also consult the window's button events so a missed async read cannot drop a trigger.
+pub(super) fn key_held(vk: u8) -> bool {
+    // SAFETY: this queries the state of a Win32 virtual key.
+    let async_down = (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0;
+    held_with_async_state(vk, async_down)
+}
+
 /// Forgets every button: the focus is gone, so no `WM_*BUTTONUP` is coming.
 pub(crate) fn forget_buttons() {
     LATCHED.store(0, Relaxed);
@@ -473,18 +484,9 @@ pub(super) fn sample() -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
-    // Mouse buttons: the message pump's own record of them, beside the
-    // asynchronous read. The poll runs on a worker that reads no messages,
-    // so a queue-based read there proves nothing; the pump runs on the
-    // title's thread and sees every down and up, so a press the 8 ms poll
-    // races with is not lost and two triggers can be held at once.
-    // Keyboard bindings keep the single read they had.
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ => {
-            let down = (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
-            if is_mouse_button(vk) { down || latched(vk) } else { down }
-        }
+        _ => key_held(vk),
     };
     let axes = b
         .axes
@@ -508,6 +510,23 @@ pub(super) fn sample() -> Option<PadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_button_events_keep_aim_held_while_firing() {
+        forget_buttons();
+        note_button(wm::WM_RBUTTONDOWN, 0);
+        note_button(wm::WM_LBUTTONDOWN, 0);
+        assert!(held_with_async_state(2, false));
+        assert!(held_with_async_state(1, false));
+
+        note_button(wm::WM_LBUTTONUP, 0);
+        assert!(held_with_async_state(2, false));
+        assert!(!held_with_async_state(1, false));
+        note_button(wm::WM_RBUTTONUP, 0);
+        assert!(!held_with_async_state(2, false));
+        assert!(held_with_async_state(2, true));
+    }
+
     #[test]
     fn prompts_name_the_bound_keys() {
         let b = parse("A = Shift, Enter\nRT = Mouse1\nMoveUp = W").unwrap();

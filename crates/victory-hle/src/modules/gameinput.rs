@@ -3291,9 +3291,7 @@ pub fn apply_effective_capture(
     capture: bool,
     swallow_lmb: bool,
 ) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     let capture = capture && native_mouse_enabled();
     let prev = CAPTURED.swap(capture, Ordering::SeqCst);
@@ -3310,14 +3308,10 @@ pub fn apply_effective_capture(
         GAME_HWND.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND
     };
     if capture {
-        // SAFETY: plain virtual key queries so exiting Map/Menu or clicking in cannot misfire.
-        let (lmb_down, rmb_down, mmb_down) = unsafe {
-            (
-                GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
-                GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
-                GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
-            )
-        };
+        // A button already held when leaving the map or menu must be released first.
+        let lmb_down = mnk::key_held(VK_LBUTTON as u8);
+        let rmb_down = mnk::key_held(VK_RBUTTON as u8);
+        let mmb_down = mnk::key_held(VK_MBUTTON as u8);
         let (sw_lmb, sw_rmb, sw_mmb) =
             swallow_on_capture(swallow_lmb, lmb_down, rmb_down, mmb_down);
         SWALLOW_LMB.store(sw_lmb, Ordering::Relaxed);
@@ -3731,8 +3725,7 @@ mod host {
                 0
             } else {
                 [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().enumerate()
-                    // SAFETY: virtual-key state query.
-                    .fold(0, |bits, (i, vk)| bits | ((unsafe { GetAsyncKeyState(vk) } < 0) as u32) << i)
+                    .fold(0, |bits, (i, vk)| bits | u32::from(super::mnk::key_held(vk)) << i)
             };
             Some(super::apply_mouse_sample(&mut self.mouse, delta, buttons, menu_open))
         }
@@ -3767,16 +3760,13 @@ mod host {
                 super::mouse_captured(),
             );
 
-            // SAFETY: plain async key state queries for button release / entry-exit swallow.
-            let (phys_lmb, phys_rmb, phys_mmb, phys_xb1, phys_xb2) = unsafe {
-                (
-                    GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
-                    GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
-                    GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0,
-                    GetAsyncKeyState(i32::from(VK_XBUTTON1)) < 0,
-                    GetAsyncKeyState(i32::from(VK_XBUTTON2)) < 0,
-                )
-            };
+            let (phys_lmb, phys_rmb, phys_mmb, phys_xb1, phys_xb2) = (
+                super::mnk::key_held(VK_LBUTTON as u8),
+                super::mnk::key_held(VK_RBUTTON as u8),
+                super::mnk::key_held(VK_MBUTTON as u8),
+                super::mnk::key_held(VK_XBUTTON1 as u8),
+                super::mnk::key_held(VK_XBUTTON2 as u8),
+            );
 
             let ui_mode = if focused.is_some() {
                 super::resolve_ui_mode(f1_open, super::menu_mouse_enabled(), map_active, in_menu)
