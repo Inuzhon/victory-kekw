@@ -1138,7 +1138,8 @@ mod bury_tests {
         RETIRED[0]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back((0, Retired::Any(Box::new(Flag(dropped.clone())))));
+            // Other tests may already have queued objects at later fence values.
+            .push_front((0, Retired::Any(Box::new(Flag(dropped.clone())))));
         bury(bury_lag());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !dropped.load(Ordering::Acquire) {

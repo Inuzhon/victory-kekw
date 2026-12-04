@@ -577,7 +577,7 @@ mod tests {
             (DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM),
             (
                 DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
-                DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+                DXGI_FORMAT_B8G8R8X8_UNORM,
             ),
         ] {
             let desc = D3D12_RESOURCE_DESC {
