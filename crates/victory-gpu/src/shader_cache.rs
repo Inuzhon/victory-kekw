@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use victory_pipeline::{Cache, CacheKey, Converter};
+use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
@@ -448,37 +448,36 @@ fn cached(
         produced: Mutex::new(None),
     };
     let chunks = [&build[..], container];
-    let key = CacheKey::from_chunks(&converter, &chunks);
-    let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+    let mut hit = None;
+    let published = cache.get_or_convert_checked_chunks(&converter, &chunks, |path| {
+        let Some(shader) = std::fs::read(path).ok().and_then(|bytes| decode(&bytes)) else {
+            return false;
+        };
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
-                entry = %entry_name(&path),
+                entry = %entry_name(path),
                 "shader cache entry carries SLOT_SAMPLED while VICTORY_SAMPLED_MARKS=0; translating again"
             );
-            let _ = std::fs::remove_file(&path);
-        } else {
-            HITS.fetch_add(1, Ordering::Relaxed);
-            Cache::mark_used(&path);
-            tracing::debug!(entry = %entry_name(&path), "shader from the cache");
-            return Ok(shader);
+            return false;
         }
+        hit = Some(shader);
+        true
+    });
+    if let (Some(shader), Ok(path)) = (hit, &published) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(entry = %entry_name(path), "shader from the cache");
+        return Ok(shader);
     }
 
-    // Chunks API: on a hit no concatenation happens, so a warm cache
-    // adds no per-shader allocation beyond reading the entry.
-    let published = cache
-        .get_or_convert_chunks(&converter, &chunks)
-        .map_err(|e| format!("{e:#}"));
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
         match published {
-            Ok(_) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
-            Err(error) => tracing::debug!(entry = %entry_name(&path), %error, "shader translated, cache write failed"),
+            Ok(path) => tracing::debug!(entry = %entry_name(&path), "shader translated and cached"),
+            Err(error) => tracing::debug!(%error, "shader translated, cache write failed"),
         }
         return Ok(shader);
     }
-    Err(format!("{}", published.expect_err("successful conversion retains its shader")))
+    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
 }
 
 /// An entry's name without the folders above it (they are the user's).
@@ -1088,17 +1087,14 @@ mod tests {
             "VICTORY_CONSOLE_DXC",
             "VICTORY_DIFF_ONLY",
             "VICTORY_PROBE",
+            "VICTORY_PROBE_AT",
+            "VICTORY_GS_DIR",
+            "VICTORY_GS_FILE",
             "VICTORY_REF_VS",
             "VICTORY_REF_PS",
             "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
-            // The differential fuzzer's (oracle_tests.rs): how many programs, from
-            // which seed, which shapes it leaves out, where it writes its cases.
-            "VICTORY_ORACLE_RUNS",
-            "VICTORY_ORACLE_SEED",
-            "VICTORY_ORACLE_AVOID",
-            "VICTORY_ORACLE_OUT",
         ];
         let read: Vec<&str> = victory_shader::emit::SWITCHES.split(',').filter(|s| !s.is_empty()).collect();
         assert!(read.contains(&"VICTORY_WAVE_WIDE"), "the translator's switches are listed: {read:?}");

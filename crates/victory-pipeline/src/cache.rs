@@ -147,10 +147,22 @@ impl Cache {
         converter: &dyn Converter,
         chunks: &[&[u8]],
     ) -> Result<PathBuf> {
+        self.get_or_convert_checked_chunks(converter, chunks, |_| true)
+    }
+
+    /// Like [`Self::get_or_convert_chunks`], with validation of existing
+    /// entries before reuse. An invalid entry is converted and replaced.
+    pub fn get_or_convert_checked_chunks(
+        &self,
+        converter: &dyn Converter,
+        chunks: &[&[u8]],
+        mut valid: impl FnMut(&Path) -> bool,
+    ) -> Result<PathBuf> {
         let key = CacheKey::from_chunks(converter, chunks);
         let path = self.path_for(&key);
         if let Ok(meta) = std::fs::metadata(&path)
             && meta.is_file()
+            && valid(&path)
         {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
             touch(&path, &meta);
@@ -164,7 +176,7 @@ impl Cache {
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();
         // A preceding converter may have published while we were waiting.
-        if path.is_file() {
+        if path.is_file() && valid(&path) {
             return Ok(path);
         }
         let total: usize = chunks.iter().map(|c| c.len()).sum();
