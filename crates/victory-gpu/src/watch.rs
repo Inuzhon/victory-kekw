@@ -997,26 +997,26 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    let _all = Asking::hold_all();
-    if journal().kept {
-        return;
-    }
     // The runs asked about: pieces close together, with the pages between
     // them, which the kernel's asking walks and resets too.
     let runs = ahead_runs(&pieces, ahead_gap());
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
+    // A submission may have installed its own asking while we waited.
+    if journal().kept {
+        return;
+    }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
         ask_run(&pieces[i..k], &mut asked, &mut written);
     }
     note_hot(&written);
     let mut j = journal_mut();
-    j.ahead_asked = next_asking();
-    j.ahead = merged(asked);
-    let now = j.ahead_asked;
+    let now = next_asking();
+    if !j.kept {
+        j.ahead_asked = now;
+        j.ahead = merged(asked);
+    }
     for (page, parts) in written {
         j.note(page, parts, now);
     }
