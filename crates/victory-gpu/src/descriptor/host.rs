@@ -220,6 +220,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// With `VICTORY_QUICK_KEEP=1`, the identities in `kept`, published under
+    /// each slot's lock. Only used to recognise a repeat of an already held
+    /// resource. Taking or replacing an actual COM reference still locks.
+    kept_ids: Box<[std::sync::atomic::AtomicUsize]>,
     /// Two-level 64-bit bitmap allocator for dynamic slots (taken by lists
     /// not yet reset), with its next-fit cursor and `too_long` watermark.
     next: Mutex<DynamicSlots>,
@@ -3563,6 +3567,13 @@ impl HostHeap {
             .flatten()
             .map_or((None, false), |(s, wb)| (Some(s), wb));
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let kept_id_count = if !sampler && crate::asked_for!("VICTORY_QUICK_KEEP") {
+            static NOTICE: std::sync::Once = std::sync::Once::new();
+            NOTICE.call_once(|| tracing::info!("repeated descriptor owners skip taking the slot lock (VICTORY_QUICK_KEEP=1)"));
+            count + extra
+        } else {
+            0
+        };
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -3588,6 +3599,7 @@ impl HostHeap {
             away: Mutex::default(),
             gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_ids: (0..kept_id_count).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
@@ -5578,8 +5590,7 @@ impl HostHeap {
     fn take_kept(&self, slots: &DynamicSlots, at: u32, n: u32, retired: &mut Vec<ID3D12Resource>) {
         for slot in at..at.saturating_add(n).min(self.dynamic) {
             if slots.is_taken(slot) == Some(true)
-                && let Some(kept) = self.kept.get((self.count + slot) as usize)
-                && let Some(resource) = kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(resource) = self.replace_kept(self.count + slot, 0, || None)
             {
                 retired.push(resource);
             }
@@ -5751,45 +5762,43 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        if let Some(old) = self.replace_kept(index, Self::kept_id(resource.as_ref()), || resource) {
             crate::host::retire_resource(old);
         }
     }
 
-    /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
-    /// holds the same COM object returns without cloning (`AddRef`/`Release`).
+    /// As [`HostHeap::keep`], borrowing `resource` so a repeat neither clones
+    /// its `AddRef` nor takes the slot's lock with `VICTORY_QUICK_KEEP=1`.
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        let id = Self::kept_id(resource);
+        if id != 0 && self.kept_ids.get(index as usize).is_some_and(|kept| kept.load(Ordering::Acquire) == id) {
             return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to clone or retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.cloned())
-        };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
+        }
+        if let Some(old) = self.replace_kept(index, id, || resource.cloned()) {
             crate::host::retire_resource(old);
         }
+    }
+
+    fn kept_id(resource: Option<&ID3D12Resource>) -> usize {
+        use windows::core::Interface;
+        resource.map_or(0, |resource| resource.as_raw() as usize)
+    }
+
+    /// Publish any change to the actual owner and its identity under the same
+    /// slot lock, including detaching dynamic slots before they are recycled.
+    /// The caller retires the old owner after the relevant locks are released.
+    fn replace_kept(
+        &self, index: u32, id: usize, resource: impl FnOnce() -> Option<ID3D12Resource>,
+    ) -> Option<ID3D12Resource> {
+        let mut slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        if Self::kept_id(slot.as_ref()) == id {
+            return None;
+        }
+        let old = std::mem::replace(&mut *slot, resource());
+        if let Some(kept) = self.kept_ids.get(index as usize) {
+            kept.store(id, Ordering::Release);
+        }
+        old
     }
 
     /// What slot `index` views.
@@ -11591,6 +11600,9 @@ void main() {
         assert!(heap.kept_in(first).is_some());
         heap.release(heap.id(), first, 1, true);
         assert!(heap.kept_in(first).is_none());
+        if let Some(id) = heap.kept_ids.get(first as usize) {
+            assert_eq!(id.load(Ordering::Acquire), 0);
+        }
 
         heap.release(heap.id(), first, 1, true);
         assert!(heap.kept_in(0).is_some());
@@ -11602,6 +11614,9 @@ void main() {
         heap.keep_ref(attached, Some(&buffer));
         heap.release(heap.id(), attached, 1, false);
         assert!(heap.kept_in(attached).is_some());
+        if let Some(id) = heap.kept_ids.get(attached as usize) {
+            assert_eq!(id.load(Ordering::Acquire), HostHeap::kept_id(Some(&buffer)));
+        }
     }
 
     #[test]
@@ -12523,6 +12538,36 @@ mod zero_alloc_tests {
         assert!(matches!(crate::host::references(&buf_b), 1 | 2));
 
         heap.release(heap.id(), s0, 1, true);
+    }
+
+    #[test]
+    fn repeated_descriptor_owner_returns_while_the_slot_is_locked() {
+        if !crate::asked_for!("VICTORY_QUICK_KEEP") {
+            return;
+        }
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 4)) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let index = heap.dynamic(1).unwrap();
+        let (buffer, _) = host.upload_buffer(256).expect("upload buffer");
+        heap.keep(index, Some(buffer.clone()));
+        let slot = heap.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner());
+        let completed = std::thread::scope(|scope| {
+            let (done, completion) = std::sync::mpsc::channel();
+            let heap = &heap;
+            let buffer = &buffer;
+            scope.spawn(move || {
+                heap.keep_ref(index, Some(buffer));
+                let _ = done.send(());
+            });
+            let completed = completion.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            drop(slot);
+            completed
+        });
+        assert!(completed, "a repeated owner still waited on the slot lock");
+        assert_eq!(crate::host::references(&buffer), 2);
+        heap.release(heap.id(), index, 1, true);
     }
 }
 
