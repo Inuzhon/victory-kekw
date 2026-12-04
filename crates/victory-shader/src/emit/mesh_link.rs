@@ -9,9 +9,19 @@ use super::{
 use crate::dxbc::u32_at;
 use crate::{Container, FourCC, ShaderError};
 
-/// Enable linking for oversized mesh shaders.
+#[cfg(all(test, windows))]
+mod tests;
+
+/// Try linking oversized mesh shaders by default. `0` keeps their original
+/// signatures, and `1` requires the link to succeed.
 pub fn mesh_link_enabled() -> bool {
-    std::env::var_os("VICTORY_MESH_LINK").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_MESH_LINK").is_none_or(|v| v == "1")
+}
+
+/// When the mode is unset, the adapter can still try the original pipeline
+/// if the fully live signature cannot be linked within the limit.
+pub fn mesh_link_is_automatic() -> bool {
+    std::env::var_os("VICTORY_MESH_LINK").is_none()
 }
 
 /// Whether a translated mesh template needs its pixel signature before PSO creation.
@@ -74,6 +84,10 @@ thread_local! {
     static INPUTS: std::cell::RefCell<Option<Vec<SigElement>>> = const { std::cell::RefCell::new(None) };
 }
 fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
+    with_inputs(inputs, || super::translate(source))
+}
+
+fn with_inputs<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Vec<SigElement>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -81,7 +95,7 @@ fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader
         }
     }
     let _restore = Restore(INPUTS.replace(Some(inputs)));
-    super::translate(source)
+    f()
 }
 
 /// Remove unread generic inputs and narrow the remaining declarations to their

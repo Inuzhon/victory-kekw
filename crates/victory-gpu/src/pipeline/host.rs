@@ -792,36 +792,43 @@ impl HostPipeline {
             // new name keeps such entries, stored before, from being
             // looked up again.
             let mesh_shader = &stages[0].0;
-            let linked_ms;
-            let linked_ps;
-            let mut ms = code(0);
-            let mut ps = code(1);
-            if mesh_shader.translated()?.mesh_requires_link {
+            let original_ms = code(0);
+            let original_ps = code(1);
+            let linked = if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
-                linked_ps = stages
-                    .get(1)
-                    .map(|(pixel, _)| {
+                let try_link = || {
+                    let pixel = stages.get(1).map(|(pixel, _)| {
                         linked_shader(
                             &pixel.container,
                             MeshLink::Pixel { masked: pixel.masked },
                         )
-                    })
-                    .transpose()
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
-                    .ok()?;
-                let pixel_dxil = linked_ps.as_ref().map(|pixel| pixel.dxil.as_slice());
-                linked_ms = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "mesh signature link failed"))
-                    .ok()?;
-                let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
+                    }).transpose()?;
+                    let pixel_dxil = pixel.as_ref().map(|pixel| pixel.dxil.as_slice());
+                    let mesh = linked_shader(&mesh_shader.container, MeshLink::Mesh(pixel_dxil))?;
+                    Ok::<_, String>((mesh, pixel))
                 };
-                ms = bytecode(&linked_ms.dxil);
-                if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                match try_link() {
+                    Ok(pair) => Some(pair),
+                    Err(error) if victory_shader::emit::mesh_link_is_automatic() => {
+                        tracing::warn!(%error, ?shaders, "mesh signature link failed; trying the original pipeline");
+                        None
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh signature link failed");
+                        return None;
+                    }
                 }
-            }
+            } else {
+                None
+            };
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let (mut ms, mut ps) = linked.as_ref().map_or((original_ms, original_ps), |(mesh, pixel)| {
+                (bytecode(&mesh.dxil), pixel.as_ref().map_or(original_ps, |pixel| bytecode(&pixel.dxil)))
+            });
+            let mut signature_linked = linked.is_some();
             let none = D3D12_SHADER_BYTECODE::default();
             let make_mesh = |mesh, pixel| {
                 let name = super::library::name(
@@ -840,10 +847,6 @@ impl HostPipeline {
                 .then(|| early_skin_normal_probe(&ms, &ps))
                 .flatten()
                 .and_then(|(mesh, pixel)| {
-                    let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: bytes.as_ptr().cast(),
-                        BytecodeLength: bytes.len(),
-                    };
                     let replacement_mesh = mesh.map_or(ms, bytecode);
                     let replacement_pixel = bytecode(pixel);
                     match make_mesh(replacement_mesh, replacement_pixel) {
@@ -864,7 +867,18 @@ impl HostPipeline {
                 });
             #[cfg(not(feature = "diagnostics"))]
             let marked = None;
-            let pso = match marked.map_or_else(|| make_mesh(ms, ps), Ok) {
+            let made = marked.map_or_else(|| make_mesh(ms, ps), Ok).or_else(|error| {
+                if !signature_linked || !victory_shader::emit::mesh_link_is_automatic() || super::library::naming_only() {
+                    return Err(error);
+                }
+                tracing::warn!(%error, ?shaders, "linked mesh pipeline refused; trying the original pipeline");
+                let pso = make_mesh(original_ms, original_ps)?;
+                ms = original_ms;
+                ps = original_ps;
+                signature_linked = false;
+                Ok(pso)
+            });
+            let pso = match made {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
                 Err(e) => {
@@ -918,7 +932,7 @@ impl HostPipeline {
                 Some((roots, launched)) => (launched, Some((roots, pso))),
                 None => (pso, None),
             };
-            tracing::info!(?shaders, launch = launch.is_some(), "host mesh pipeline");
+            tracing::info!(?shaders, signature_linked, launch = launch.is_some(), "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,

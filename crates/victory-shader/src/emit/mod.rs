@@ -747,7 +747,8 @@ pub fn diagnose_gs_container(container: &[u8]) -> Result<(), ShaderError> {
 }
 
 mod mesh_link;
-pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};mod water_tile_append;
+pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_link_is_automatic, mesh_requires_link};
+mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
