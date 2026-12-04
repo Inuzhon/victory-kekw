@@ -545,9 +545,10 @@ impl Fallback {
 /// made since the start.
 static FALLBACK_LIVE: [[AtomicU64; 2]; FALLBACKS] = [const { [const { AtomicU64::new(0) }; 2] }; FALLBACKS];
 static FALLBACK_TOTAL: [[AtomicU64; 2]; FALLBACKS] = [const { [const { AtomicU64::new(0) }; 2] }; FALLBACKS];
+static FALLBACK_WINDOWS: [AtomicU64; FALLBACKS] = [const { AtomicU64::new(0) }; FALLBACKS];
 
 /// A copy without a device-local side was made: count it while it lives.
-pub(crate) fn fallback_add(bytes: u64, why: Fallback) {
+pub(crate) fn fallback_add(bytes: u64, why: Fallback, window: bool) {
     if bytes == 0 {
         return;
     }
@@ -556,6 +557,9 @@ pub(crate) fn fallback_add(bytes: u64, why: Fallback) {
     FALLBACK_LIVE[i][1].fetch_add(bytes, Ordering::Relaxed);
     FALLBACK_TOTAL[i][0].fetch_add(1, Ordering::Relaxed);
     FALLBACK_TOTAL[i][1].fetch_add(bytes, Ordering::Relaxed);
+    if window {
+        FALLBACK_WINDOWS[i].fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Bytes of copies alive now whose GPU-visible side is system memory.
@@ -575,14 +579,17 @@ pub(crate) fn fallback_live_bytes() -> u64 {
     bytes
 }
 
-/// Such a copy went.
-pub(crate) fn fallback_freed(bytes: u64, why: Fallback) {
+/// A copy or the occupied pages of a tiled window went.
+pub(crate) fn fallback_freed(bytes: u64, count: u64, why: Fallback, window: bool) {
     if bytes == 0 {
         return;
     }
     let i = why.index();
-    FALLBACK_LIVE[i][0].fetch_sub(1, Ordering::Relaxed);
+    FALLBACK_LIVE[i][0].fetch_sub(count, Ordering::Relaxed);
     FALLBACK_LIVE[i][1].fetch_sub(bytes, Ordering::Relaxed);
+    if window {
+        FALLBACK_WINDOWS[i].fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 /// Directly backed copies: not copies at all, but buffers placed over the title's own memory
@@ -692,12 +699,13 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
     if !forced && live_bytes == 0 && live_direct == 0 {
         return;
     }
-    let (mut live_count, mut total_count, mut total_bytes) = (0u64, 0u64, 0u64);
+    let (mut live_count, mut total_count, mut total_bytes, mut window_bytes) = (0u64, 0u64, 0u64, 0u64);
     let mut reasons = String::new();
     for reason in ORDER {
         let i = reason.index();
         let n = FALLBACK_LIVE[i][0].load(Ordering::Relaxed);
         let b = FALLBACK_LIVE[i][1].load(Ordering::Relaxed);
+        window_bytes += FALLBACK_WINDOWS[i].load(Ordering::Relaxed).min(b);
         live_count += n;
         total_count += FALLBACK_TOTAL[i][0].load(Ordering::Relaxed);
         total_bytes += FALLBACK_TOTAL[i][1].load(Ordering::Relaxed);
@@ -749,13 +757,16 @@ pub(crate) fn placement_line(memory: Option<[[u64; 4]; 2]>) {
         None => (0, 0, 0, 0),
     };
     let (live_mb, total_mb) = (fallback_mib(live_bytes), fallback_mib(total_bytes));
+    let window_mb = fallback_mib(window_bytes);
+    let title_mb = fallback_mib(live_bytes.saturating_sub(window_bytes));
     let detail = if reasons.is_empty() { String::new() } else { format!(": {reasons}") };
     tracing::info!(
         "memory placement: host buffers the copy and transfer machinery made since the start, as the API reports them: \
          device-local {dl_n} ({dl_mb} MB), CPU-visible {cv_n} ({cv_mb} MB), staging {up_n} ({up_mb} MB), \
          readback {rb_n} ({rb_mb} MB), CPU-mapped VRAM {mv_n} ({mv_mb} MB), other {ot_n} ({ot_mb} MB); copies whose \
          GPU-visible side is system memory, alive {live_count} ({live_mb} MB){detail}, {total_count} ({total_mb} MB) \
-         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB"
+         made since the start{direct_detail}; DXGI local {local_used}/{local_budget} MB, shared {shared_used}/{shared_budget} MB; \
+         live system-backed copy bytes: windows {window_mb} MB, title buffers {title_mb} MB"
     );
 }
 
@@ -831,12 +842,29 @@ mod tests {
         let live = || FALLBACK_LIVE[Fallback::Cap.index()][1].load(Ordering::Relaxed);
         let made = || FALLBACK_TOTAL[Fallback::Cap.index()][1].load(Ordering::Relaxed);
         let (live_before, made_before) = (live(), made());
-        fallback_add(1 << 20, Fallback::Cap);
+        fallback_add(1 << 20, Fallback::Cap, false);
         assert_eq!(live(), live_before + (1 << 20));
         assert_eq!(made(), made_before + (1 << 20));
-        fallback_freed(1 << 20, Fallback::Cap);
+        fallback_freed(1 << 20, 1, Fallback::Cap, false);
         assert_eq!(live(), live_before);
         assert_eq!(made(), made_before + (1 << 20), "what was made stays counted");
+    }
+
+    #[test]
+    fn retiring_a_tiled_window_removes_all_its_pages() {
+        let why = Fallback::ViewCopy;
+        let live = &FALLBACK_LIVE[why.index()];
+        let windows = &FALLBACK_WINDOWS[why.index()];
+        let before = live.each_ref().map(|value| value.load(Ordering::Relaxed));
+        let windows_before = windows.load(Ordering::Relaxed);
+        let page = 64 << 10;
+        fallback_add(page, why, true);
+        fallback_add(page, why, true);
+        assert_eq!(live[0].load(Ordering::Relaxed), before[0] + 2);
+        assert_eq!(windows.load(Ordering::Relaxed), windows_before + 2 * page);
+        fallback_freed(2 * page, 2, why, true);
+        assert_eq!(live.each_ref().map(|value| value.load(Ordering::Relaxed)), before);
+        assert_eq!(windows.load(Ordering::Relaxed), windows_before);
     }
 
     #[test]

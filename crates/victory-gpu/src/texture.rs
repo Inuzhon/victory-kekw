@@ -197,6 +197,10 @@ struct Last {
     plane_same: bool,
     plane_changes: u32,
     plane_trust_until: u64,
+    /// Signature of the bytes that filled the last upload at submission.
+    plane_uploaded: Option<Digest>,
+    /// Recorded uploads whose source has yet to be filled.
+    plane_pending: usize,
 }
 
 impl Last {
@@ -232,7 +236,51 @@ impl Last {
                 self.plane_trust_until = frame + TRUST;
             }
         }
-        same
+        same && self.plane_pending == 0 && self.plane_uploaded == Some(now)
+    }
+}
+
+/// A list can be recorded ahead of submission, or be reset without executing.
+/// Keep its pending upload separate from the last snapshot used for reuse.
+struct PlaneUpload {
+    staging: Arc<Staging>,
+    reuse: bool,
+    pending: std::cell::Cell<bool>,
+}
+
+impl PlaneUpload {
+    fn new(staging: &Arc<Staging>, reuse: bool) -> Self {
+        if reuse {
+            staging.last.lock().unwrap_or_else(|e| e.into_inner()).plane_pending += 1;
+        }
+        Self { staging: staging.clone(), reuse, pending: std::cell::Cell::new(reuse) }
+    }
+
+    fn remembers_snapshot(&self) -> bool {
+        if !self.reuse {
+            return false;
+        }
+        let last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        crate::frame::current() >= last.plane_trust_until
+    }
+
+    fn filled(&self, snapshot: Option<Digest>) {
+        if self.reuse {
+            let mut last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.plane_uploaded = snapshot;
+            if self.pending.replace(false) {
+                last.plane_pending -= 1;
+            }
+        }
+        self.staging.uploaded.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for PlaneUpload {
+    fn drop(&mut self) {
+        if self.pending.get() {
+            self.staging.last.lock().unwrap_or_else(|e| e.into_inner()).plane_pending -= 1;
+        }
     }
 }
 
@@ -1358,9 +1406,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
-        // Its memory is what it was when a list last recorded its upload:
-        // the host copy already holds these bytes.
-        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+        let mip = &staging.layout.mips[0];
+        let straight = mip.offset == 0
+            && mip.pitch as usize * staging.layout.desc.element_bytes as usize == pitch
+            && bytes <= len;
+        let read = if straight { bytes } else { len };
+        let reuse = plane_same();
+        if reuse && staging.plane_unchanged(read) {
             let n = PLANES[1].fetch_add(1, Relaxed) + 1;
             PLANES[2].fetch_add(bytes as u64, Relaxed);
             if n == 1 || n.is_multiple_of(20_000) {
@@ -1374,15 +1426,23 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             return;
         }
         PLANES[0].fetch_add(1, Relaxed);
-        let plane = staging.clone();
-        let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+        let upload = PlaneUpload::new(&staging, reuse);
+        let Some(source) = list.plane_upload(bytes as u64, (at, read), move |dst| {
+            let snapshot = fill_plane(
+                &upload.staging.layout,
+                (at, read),
+                dst,
+                bytes,
+                pitch,
+                straight,
+                upload.remembers_snapshot(),
+            );
+            upload.filled(snapshot);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        staging.uploaded.store(true, Relaxed);
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1830,48 +1890,53 @@ fn guard_upload(list: &HostList, resource: This) -> bool {
 
 fn fill_plane(
     layout: &victory_formats::texture::Layout,
-    at: usize,
-    len: usize,
+    (at, len): (usize, usize),
     dst: usize,
     bytes: usize,
     pitch: usize,
-) {
+    straight: bool,
+    remember: bool,
+) -> Option<Digest> {
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
-    let mip = &layout.mips[0];
-    let straight = mip.offset == 0
-        && mip.pitch as usize * layout.desc.element_bytes as usize == pitch
-        && bytes <= len;
     // First without the runtime's lock on its mappings: a read that has every
     // page reads the plane's bytes safely, and one that misses a page fails and
     // retries below with the mapping lock held. Avoids submitting-thread waits
     // behind XMemMapPhysicalPages (`readmet3xt-lab/foxhound` commit `4349ab56`,
     // GPL-3.0-or-later; opt8 tl.70: 19 waits, 4.9 ms/frame).
     // `VICTORY_PLANE_PIN=1`: always take the lock first, as before.
-    if !crate::asked_for!("VICTORY_PLANE_PIN") {
-        let read = if straight {
-            crate::host::read_into(at as *const _, out)
-        } else {
-            with_read(len, |read| {
-                crate::host::read_into(at as *const _, read)
-                    && layout.detile(read, 0, 0, out, pitch, bytes).is_ok()
-            })
-        };
-        if read {
-            return;
+    let pin = crate::asked_for!("VICTORY_PLANE_PIN");
+    if straight && !remember {
+        if pin || !crate::host::read_into(at as *const _, out) {
+            let _pin = crate::watch::title_memory_reading();
+            if !crate::host::read_into(at as *const _, out) {
+                crate::host::copy_mapped(out.as_mut_ptr(), at as *const u8, len, false);
+            }
         }
+        return None;
     }
-    let _pin = crate::watch::title_memory_reading();
-    if straight && crate::host::read_into(at as *const _, out) {
-        return;
-    }
+    // Hash the same snapshot used for the upload, without reading back from
+    // its write-combined memory. Partly mapped planes are always checked again.
     with_read(len, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
-        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+        let complete = if !pin && crate::host::read_into(at as *const _, read) {
+            true
+        } else {
+            let _pin = crate::watch::title_memory_reading();
+            let complete = crate::host::read_into(at as *const _, read);
+            if !complete {
+                crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
+            }
+            complete
+        };
+        if straight {
+            out.copy_from_slice(read);
+        } else if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
             out.fill(0);
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
+            return None;
         }
-    });
+        (remember && complete).then(|| digest(read))
+    })
 }
 
 /// Levels on demand: the levels a list claimed for its zeros
@@ -2132,7 +2197,8 @@ fn movie_alpha_plane_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI
 
 #[cfg(test)]
 mod movie_plane_tests {
-    use super::movie_alpha_plane_format;
+    use super::{digest, fill_plane, movie_alpha_plane_format};
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UINT};
 
     #[test]
@@ -2140,6 +2206,47 @@ mod movie_plane_tests {
         assert!(movie_alpha_plane_format(DXGI_FORMAT_A8_UNORM));
         assert!(!movie_alpha_plane_format(DXGI_FORMAT_R8_UNORM));
         assert!(!movie_alpha_plane_format(DXGI_FORMAT_R8_UINT));
+    }
+
+    #[test]
+    fn snapshot_hashes_the_source_used_for_both_upload_pitches() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 19,
+            height: 3,
+            depth: 1,
+            mips: 1,
+            element_bytes: 1,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle(0),
+        };
+        let layout = Layout::new(&desc).expect("linear layout");
+        let guest_pitch = layout.mips[0].pitch as usize;
+        let mut input = vec![0; layout.size as usize];
+        for (row, value) in [13, 57, 91].into_iter().enumerate() {
+            input[row * guest_pitch..row * guest_pitch + desc.width as usize].fill(value);
+        }
+        for (pitch, straight) in [(guest_pitch, true), (guest_pitch + 256, false)] {
+            let mut output = vec![0; pitch * desc.height as usize];
+            let read = if straight { output.len() } else { input.len() };
+            let snapshot = fill_plane(
+                &layout,
+                (input.as_ptr() as usize, read),
+                output.as_mut_ptr() as usize,
+                output.len(),
+                pitch,
+                straight,
+                true,
+            );
+            assert_eq!(snapshot, Some(digest(&input[..read])));
+            for row in 0..desc.height as usize {
+                assert_eq!(
+                    &output[row * pitch..row * pitch + desc.width as usize],
+                    &input[row * guest_pitch..row * guest_pitch + desc.width as usize],
+                );
+            }
+        }
     }
 }
 
@@ -2203,7 +2310,8 @@ impl Staging {
     /// Forgets what the staging buffer was last filled from: the next
     /// refresh detiles anew, whether the memory changed or not.
     fn forget(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Last::default();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Last { plane_pending: last.plane_pending, ..Last::default() };
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -2291,15 +2399,11 @@ impl Staging {
         false
     }
 
-    /// Whether a linear plane's memory ([`Staging::movie_plane`]) matches the
-    /// digest from an earlier frame ([`plane_same`]).
-    fn plane_unchanged(&self) -> bool {
+    /// Whether the plane matches the last snapshot filled for a submission.
+    fn plane_unchanged(&self, len: usize) -> bool {
         let frame = crate::frame::current();
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        last.plane_step(frame, || {
-            let (at, len) = self.memory();
-            with_title(at as *const u8, len, digest)
-        })
+        last.plane_step(frame, || with_title(self.memory, len, digest))
     }
 
     /// Returns the bytes of title memory read.
@@ -3907,15 +4011,50 @@ mod allocation_costs {
     }
 
     #[test]
+    fn a_plane_not_yet_copied_is_not_reused() {
+        let mut last = super::Last::default();
+        let frame = super::digest(&[12; 32]);
+
+        assert!(!last.plane_step(1, || frame));
+        assert!(!last.plane_step(2, || frame));
+    }
+
+    #[test]
+    fn reuse_requires_matching_snapshot_and_no_pending_upload() {
+        let current = super::digest(&[12; 32]);
+        let different_snapshot = super::digest(&[34; 32]);
+        let mut last = super::Last::default();
+        assert!(!last.plane_step(1, || current));
+
+        // The guest changed before the deferred fill. The hash observed
+        // while recording is no longer what that upload will copy.
+        last.plane_uploaded = Some(different_snapshot);
+        assert!(!last.plane_step(2, || current));
+
+        last.plane_uploaded = Some(current);
+        last.plane_pending = 1;
+        assert!(!last.plane_step(3, || current));
+
+        // Resetting an unsubmitted list releases its claim. The matching
+        // snapshot that was already filled can be reused again.
+        last.plane_pending = 0;
+        assert!(last.plane_step(4, || current));
+    }
+
+    #[test]
     fn plane_step_skips_static_and_trusts_active_video() {
         let mut last = super::Last::default();
         let d = |seed: u8| super::digest(&[seed; 16]);
         let samples = std::cell::Cell::new(0usize);
         let mut step = |frame: u64, val: u8| {
-            last.plane_step(frame, || {
+            let skip = last.plane_step(frame, || {
                 samples.set(samples.get() + 1);
                 d(val)
-            })
+            });
+            if !skip {
+                last.plane_uploaded = (frame >= last.plane_trust_until).then(|| d(val));
+            }
+            skip
         };
 
         // First sample seeds baseline and triggers upload.
@@ -3948,9 +4087,12 @@ mod allocation_costs {
         assert!(!step(34, 13));
         assert_eq!(samples.get(), 7);
 
-        // At frame 35, trust expires and hashing resumes.
-        assert!(step(35, 13));
+        // The first upload after the trust window re-establishes the exact
+        // snapshot, since fills inside the window did not hash their bytes.
+        assert!(!step(35, 13));
         assert_eq!(samples.get(), 8);
+        assert!(step(36, 13));
+        assert_eq!(samples.get(), 9);
     }
 }
 

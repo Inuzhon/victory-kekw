@@ -988,19 +988,43 @@ impl<T> HeapRanges<T> {
     }
 
     fn remove(&mut self, slot: usize) {
-        if slot >= self.index.len() {
+        let Some(idx) = self.position(slot) else {
             return;
-        }
-        let idx = self.index[slot];
-        if idx == u32::MAX {
-            return;
-        }
+        };
         self.index[slot] = u32::MAX;
-        let idx = idx as usize;
         self.dense.swap_remove(idx);
         if let Some((moved_slot, _)) = self.dense.get(idx) {
             self.index[*moved_slot as usize] = idx as u32;
         }
+    }
+
+    fn position(&mut self, slot: usize) -> Option<usize> {
+        let idx = *self.index.get(slot)?;
+        if idx == u32::MAX {
+            return None;
+        }
+        let position = idx as usize;
+        if self.dense.get(position).is_some_and(|(owner, _)| *owner as usize == slot) {
+            Some(position)
+        } else {
+            self.rebuild_index(slot, idx)
+        }
+    }
+
+    /// The dense entries also carry their slots, so a bad position can be
+    /// repaired without discarding the other buffer ranges.
+    #[cold]
+    fn rebuild_index(&mut self, slot: usize, invalid: u32) -> Option<usize> {
+        static REBUILDS: AtomicU64 = AtomicU64::new(0);
+        if REBUILDS.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(slot, position = invalid, ranges = self.dense.len(), "rebuilding buffer view index");
+        }
+        self.index.fill(u32::MAX);
+        for (position, (owner, _)) in self.dense.iter().enumerate() {
+            self.index[*owner as usize] = position as u32;
+        }
+        let repaired = self.index[slot];
+        (repaired != u32::MAX).then_some(repaired as usize)
     }
 
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
@@ -1012,12 +1036,11 @@ impl<T> HeapRanges<T> {
         if slot_idx >= self.index.len() {
             self.index.resize(slot_idx + 1, u32::MAX);
         }
-        let idx = self.index[slot_idx];
-        if idx == u32::MAX {
+        if let Some(idx) = self.position(slot_idx) {
+            self.dense[idx].1 = range;
+        } else {
             self.index[slot_idx] = self.dense.len() as u32;
             self.dense.push((slot, range));
-        } else {
-            self.dense[idx as usize].1 = range;
         }
     }
 
@@ -1078,6 +1101,33 @@ mod heap_range_tests {
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    #[test]
+    fn forgetting_a_part_repairs_an_out_of_bounds_position() {
+        let mut ranges = HeapRanges::default();
+        ranges.set(1, Some(("forgotten", 0, 1)));
+        ranges.set(2, Some(("kept", 2, 3)));
+        ranges.index[1] = 0xffff_ff2c;
+
+        ranges.forget_part(1, 4);
+
+        assert!(ranges.is_none(1));
+        assert_eq!(ranges.ranges().collect::<Vec<_>>(), [&("kept", 2, 3)]);
+        ranges.set(2, None);
+        assert_eq!(ranges.ranges().count(), 0);
+    }
+
+    #[test]
+    fn writing_a_slot_repairs_a_position_owned_by_another_slot() {
+        let mut ranges = HeapRanges::default();
+        ranges.set(1, Some(("old", 0, 1)));
+        ranges.set(2, Some(("kept", 2, 3)));
+        ranges.index[1] = ranges.index[2];
+
+        ranges.set(1, Some(("updated", 4, 5)));
+
+        assert_eq!(ranges.dense, [(1, ("updated", 4, 5)), (2, ("kept", 2, 3))]);
     }
 
     /// The slots whose kept copy is a window taken over are found, and

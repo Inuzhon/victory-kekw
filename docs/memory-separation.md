@@ -74,10 +74,11 @@ card side this frame is not a refusal by the policy and is not placed directly b
 decision; it is a copy in system memory until the late policy gives it a device-local side (or
 not).
 
-The second memory sides are experiments, off by default: `VICTORY_CARD_ALL` gives every title
-buffer's copy a second system-memory side, and `VICTORY_WINDOWS_OWN` does it for windows. A
-second side is system memory. It is counted by the placement ledger, not against the device-local
-budget of its path (section 5).
+`VICTORY_CARD_ALL` keeps two sides for title buffers even when the GPU-visible side has to
+stay in system memory. `VICTORY_WINDOWS_OWN` does the same for windows. The placement ledger
+tracks those system-memory sides. `VICTORY_LOCAL_CARD_BUDGET=1` also excludes system-memory
+sides of title buffers from their device-local quota. With the switch off, the title buffer
+quota includes both placements.
 
 ## 5. The placement ledger
 
@@ -87,7 +88,8 @@ when `VICTORY_MEMORY_REPORT` is set; `=0` silences it):
 - host buffers made since the start as the API reports them: count and MB by `HeapClass`;
 - copies whose GPU-visible side is system memory: alive count and MB by `Fallback` reason
   (switch off, not eligible, host unavailable, budget, cap, allocation failed, view copy), and the
-  total made since the start;
+  total made since the start. Live bytes are split between windows and title buffers. For a
+  tiled window, only backed pages count, and each counts as an allocation;
 - directly backed copies: windows and title buffers alive, total made, and the refused direct asks
   by `NoDirect` reason (not openable, cap, host refused, host unavailable);
 - the system's DXGI local and shared usage/budget for comparison.
@@ -95,6 +97,12 @@ when `VICTORY_MEMORY_REPORT` is set; `=0` silences it):
 The line is the measurement the direct-access switches are evaluated with: run with the switches
 off, then on the same save, and compare what moved from the fallback classes to the directly
 backed counts and what still had to copy.
+
+On the RTX 3060 storefront scene, the peak Shared usage was 6.39 GiB with ordinary windows
+and 5.11 GiB with 64 KiB pages. The 1,021 MiB window quota accounted for the system placement
+in the control while the process still had about 3.8 GiB of its DXGI local budget available.
+Mean frame rates were 15.34 and 15.32 FPS. The `Play-12GB.cmd` profile opts into paging windows
+through `VICTORY_WINDOWS_TILED=1`.
 
 ## 6. Direct access
 

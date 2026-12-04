@@ -81,7 +81,7 @@ impl Tiled {
         self.cpu[page].store(data, Ordering::Release);
         LIVE[usize::from(self.kind == Kind::Mapped)][2].fetch_add(TILE as u64, Ordering::Relaxed);
         if let Some(why) = self.fallback {
-            residency::fallback_add(TILE as u64, why);
+            residency::fallback_add(TILE as u64, why, true);
         }
         data.wrapping_add(offset % TILE)
     }
@@ -94,7 +94,7 @@ impl Tiled {
         counts[1].fetch_sub((tiles.len() * TILE) as u64, Ordering::Relaxed);
         counts[2].fetch_sub(occupied, Ordering::Relaxed);
         if let Some(why) = self.fallback {
-            residency::fallback_freed(occupied, why);
+            residency::fallback_freed(occupied, occupied / TILE as u64, why, true);
         }
         tilepool::unmap_window(resource, tiles);
     }
