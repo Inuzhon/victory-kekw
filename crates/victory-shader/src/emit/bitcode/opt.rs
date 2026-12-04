@@ -7673,9 +7673,10 @@ mod tests {
                 0x8002_0502, // out[64 + t] = v5
             ];
 
-            // Negative 3: UAV `buffer_load_dword` call between two reads keeps all 5 barriers.
-            let mut neg_uav_load_words = rar_words.to_vec();
-            neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
+            // BARRIERS alone must preserve the fence across this UAV load.
+            // DEFAULT eliminates the unused result and can then coalesce the LDS reads.
+            let mut unused_uav_load_words = rar_words.to_vec();
+            unused_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
 
             let hw = hw_host();
             let warp = Host::new(true).ok();
@@ -7691,32 +7692,28 @@ mod tests {
                 }
             };
 
-            for (label, body, unopt_pat, opt_pat) in [
-                ("adjacent_rar", rar_words.as_slice(), "BWBRBRBWBR", "BWBRRBWBR"),
+            for (label, body, expected) in [
+                ("adjacent_rar", rar_words.as_slice(), ["BWBRBRBWBR", "BWBRRBWBR", "BWBRRBWBR"]),
                 (
                     "pure_alu_between_reads",
                     alu_between_words.as_slice(),
-                    "BWBRBRBWBR",
-                    "BWBRRBWBR",
+                    ["BWBRBRBWBR", "BWBRRBWBR", "BWBRRBWBR"],
                 ),
-                ("rar_before_ret", rar_end_words.as_slice(), "BWBRBR", "BWBRR"),
+                ("rar_before_ret", rar_end_words.as_slice(), ["BWBRBR", "BWBRR", "BWBRR"]),
                 (
                     "neg_write_between_reads",
                     neg_wrwr_words.as_slice(),
-                    "BWBRBWBR",
-                    "BWBRBWBR",
+                    ["BWBRBWBR"; 3],
                 ),
                 (
                     "neg_atomic_between_reads",
                     neg_atomic_words.as_slice(),
-                    "BWBRBABR",
-                    "BWBRBABR",
+                    ["BWBRBABR"; 3],
                 ),
                 (
-                    "neg_uav_load_between_reads",
-                    neg_uav_load_words.as_slice(),
-                    "BWBRBRBWBR",
-                    "BWBRBRBWBR",
+                    "unused_uav_load_between_reads",
+                    unused_uav_load_words.as_slice(),
+                    ["BWBRBRBWBR", "BWBRBRBWBR", "BWBRRBWBR"],
                 ),
             ] {
                 let s0 = lower_split_lds_cs(body, 0);
@@ -7724,17 +7721,19 @@ mod tests {
                 let sa = lower_split_lds_cs(body, DEFAULT);
                 assert!(
                     sa.dxil.len() <= s0.dxil.len(),
-                    "{label}: ALL passes should not grow DXIL ({} vs {})",
+                    "{label}: default passes should not grow DXIL ({} vs {})",
                     sa.dxil.len(),
                     s0.dxil.len()
                 );
                 if let Some(p0) = dump_lds_pattern(&s0.dxil) {
                     let pb = dump_lds_pattern(&sb.dxil).expect("BARRIERS dump");
-                    let pa = dump_lds_pattern(&sa.dxil).expect("ALL dump");
-                    assert_eq!(p0, unopt_pat, "{label} mask=0 pattern");
-                    assert_eq!(pb, opt_pat, "{label} mask=BARRIERS pattern");
-                    assert_eq!(pa, opt_pat, "{label} mask=ALL pattern");
-                    eprintln!("{label}: opt=0 `{p0}` -> BARRIERS `{pb}`, ALL `{pa}`");
+                    let pa = dump_lds_pattern(&sa.dxil).expect("DEFAULT dump");
+                    assert_eq!(
+                        [p0.as_str(), pb.as_str(), pa.as_str()],
+                        expected,
+                        "{label}: LDS patterns without optimization, with BARRIERS, and with DEFAULT"
+                    );
+                    eprintln!("{label}: opt=0 `{p0}` -> BARRIERS `{pb}`, DEFAULT `{pa}`");
                 }
                 for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
                     let Some(h) = host_opt else { continue };
@@ -7748,7 +7747,7 @@ mod tests {
                         continue;
                     };
                     let (rb, pb) = h.compute_pipeline(&sb).expect("BARRIERS PSO");
-                    let (ra, pa) = h.compute_pipeline(&sa).expect("ALL PSO");
+                    let (ra, pa) = h.compute_pipeline(&sa).expect("DEFAULT PSO");
                     let run_one = |r: &_, p: &_, sh: &HostShader| -> Vec<u32> {
                         let ud = vec![0u32; sh.user_data_dwords().max(1) as usize];
                         h.dispatch(
@@ -7768,10 +7767,10 @@ mod tests {
                     let outb = run_one(&rb, &pb, &sb);
                     let outa = run_one(&ra, &pa, &sa);
                     assert_eq!(outb, out0, "{label} ({host_name}): BARRIERS vs 0 mismatch");
-                    assert_eq!(outa, out0, "{label} ({host_name}): ALL vs 0 mismatch");
+                    assert_eq!(outa, out0, "{label} ({host_name}): DEFAULT vs 0 mismatch");
                     if label == "adjacent_rar"
                         || label == "pure_alu_between_reads"
-                        || label == "neg_uav_load_between_reads"
+                        || label == "unused_uav_load_between_reads"
                     {
                         check_192(&outa, &format!("{label} ({host_name})"));
                     } else if label == "rar_before_ret" {
