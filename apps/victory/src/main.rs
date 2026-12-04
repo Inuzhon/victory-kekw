@@ -398,6 +398,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
+        /// List resource declarations that could not be tied to a traced use, by shader hash.
+        #[arg(long, conflicts_with = "warm")]
+        resource_audit: bool,
         /// Positive worker count (defaults to every logical core).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
@@ -701,6 +704,7 @@ fn main() -> Result<()> {
             validate,
             pipelines,
             list,
+            resource_audit,
             jobs,
             warm,
         } => {
@@ -721,7 +725,7 @@ fn main() -> Result<()> {
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, resource_audit, jobs)
         }
         Command::Shaders { paths, jobs } => {
             translate::precompile(paths, jobs.map(NonZeroUsize::get))

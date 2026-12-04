@@ -44,6 +44,8 @@ struct Tally {
     /// Used-resource entries whose root parameter no descriptor traces
     /// to, by resource and root type.
     untraced_used: BTreeMap<String, usize>,
+    resource_audit: bool,
+    untraced_rows: Vec<String>,
     /// Root parameters descriptors trace to that no used entry names.
     unlisted: usize,
     /// Vertex and pixel programs, and those whose I/O was raised.
@@ -120,6 +122,7 @@ impl Tally {
         for (k, n) in other.untraced_used {
             *self.untraced_used.entry(k).or_default() += n;
         }
+        self.untraced_rows.extend(other.untraced_rows);
         self.unlisted += other.unlisted;
         self.io_programs += other.io_programs;
         self.io_raised += other.io_raised;
@@ -271,6 +274,7 @@ pub fn run(
     validate: bool,
     pipelines: bool,
     list: bool,
+    resource_audit: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
     // Dumped shaders and validator reports are game-derived (rule #1).
@@ -329,6 +333,7 @@ pub fn run(
                     s.spawn(|| {
                         let mut t = Tally {
                             list,
+                            resource_audit,
                             ..Tally::default()
                         };
                         let mut checks = Checks {
@@ -382,6 +387,14 @@ pub fn run(
         t.untraced_used,
         t.unlisted
     );
+    if resource_audit {
+        println!("resource_audit\tshader\tstage\tresource\troot\tuser_data\troot_slot\tregister\ttable_offset_dwords");
+        let mut rows = t.untraced_rows;
+        rows.sort_unstable();
+        for row in rows {
+            println!("resource_audit\t{row}");
+        }
+    }
     println!(
         "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
          {} vertex values; exports {:?}, {} still f16 pairs)",
@@ -730,7 +743,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, &bytes, programs, &example, t, checks);
+    translate_programs(&container, &bytes, &hash, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -746,6 +759,7 @@ fn translate(
 fn translate_programs(
     container: &Container,
     bytes: &[u8],
+    shader_hash: &str,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -766,7 +780,7 @@ fn translate_programs(
                 let lanes = structured.as_ref().ok();
                 let res = match resource::track(&program, &p.layout, p.stage, lanes) {
                     Ok(r) => {
-                        tally_resources(&p, &r, t);
+                        tally_resources(&p, &r, shader_hash, t);
                         Some(r)
                     }
                     Err(ShaderError::Unsupported { offset, what }) => {
@@ -1066,7 +1080,7 @@ fn tally_io(r: &io::Io, t: &mut Tally) {
     }
 }
 
-fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
+fn tally_resources(p: &NativeProgram, r: &resource::Resources, shader_hash: &str, t: &mut Tally) {
     t.tracked += 1;
     t.scalar += r.scalar.len();
     t.dynamic += r.scalar.iter().filter(|s| s.1.dynamic.is_some()).count();
@@ -1151,6 +1165,12 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
         *t.untraced_used
             .entry(format!("{:?} via {:?}", u.kind, u.root))
             .or_default() += 1;
+        if t.resource_audit {
+            t.untraced_rows.push(format!(
+                "{shader_hash}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}\t{}",
+                p.stage, u.kind, u.root, u.user_data, u.slot, u.lower_bound, u.table_offset_dwords,
+            ));
+        }
     }
     t.unlisted += traced.difference(&listed).count();
 }
