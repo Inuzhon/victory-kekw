@@ -1,6 +1,7 @@
 //! Compare the title, CPU mirror and GPU bytes read by the character material
-//! draw. `VICTORY_MATERIAL_PROBE` supplies its title buffer and two row offsets
-//! as hexadecimal values. The probe samples one matching draw per Present.
+//! draw. `VICTORY_MATERIAL_PROBE` supplies its title buffer and two reference
+//! offsets as hexadecimal values. The shader may select other offsets in a
+//! new session, so each sample starts with the row read by the current draw.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -12,7 +13,9 @@ use crate::host::HostList;
 use crate::shadow::Shadow;
 
 const ROW_BYTES: usize = 16;
-const BYTES: usize = ROW_BYTES * 2;
+const SAMPLE_ROWS: usize = 3;
+const BYTES: usize = ROW_BYTES * SAMPLE_ROWS;
+const MAX_ACTIVE_ROWS: usize = 8;
 
 pub(crate) struct Config {
     pub(crate) base: u64,
@@ -41,7 +44,29 @@ pub(crate) fn config() -> Option<&'static Config> {
 }
 
 static PRESENT: AtomicU64 = AtomicU64::new(0);
-static LAST: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: Mutex<PresentRows> = Mutex::new(PresentRows { present: 0, rows: Vec::new() });
+
+struct PresentRows {
+    present: u64,
+    rows: Vec<u64>,
+}
+
+impl PresentRows {
+    fn take(&mut self, present: u64, row: u64) -> bool {
+        if present == 0 || present < self.present {
+            return false;
+        }
+        if present > self.present {
+            self.present = present;
+            self.rows.clear();
+        }
+        if self.rows.len() == MAX_ACTIVE_ROWS || self.rows.contains(&row) {
+            return false;
+        }
+        self.rows.push(row);
+        true
+    }
+}
 
 pub(crate) fn skipped(reason: &'static str) {
     static REPORTED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
@@ -69,8 +94,8 @@ fn read_words(address: *const u8) -> Option<Words> {
 
 #[derive(Default)]
 struct Cpu {
-    guest: [Option<Words>; 2],
-    mirror: [Option<Words>; 2],
+    guest: [Option<Words>; SAMPLE_ROWS],
+    mirror: [Option<Words>; SAMPLE_ROWS],
     selector: Option<u32>,
 }
 
@@ -81,7 +106,7 @@ pub(crate) struct Probe {
     shadow: u64,
     slot: u32,
     selector: u32,
-    rows: [u64; 2],
+    rows: [u64; SAMPLE_ROWS],
     written: bool,
 }
 
@@ -98,22 +123,21 @@ pub(crate) fn record(
     }
     let selector = u32::from_le_bytes(raw);
     let active = u64::from(selector & !3);
-    if active + ROW_BYTES as u64 > size {
-        return Err("draw selects outside the material SRV");
+    let rows = [active, config.rows[0], config.rows[1]];
+    if active.max(config.rows[1]).checked_add(ROW_BYTES as u64).is_none_or(|end| end > size) {
+        return Err("material SRV does not cover the sample offsets");
     }
     if !shadow.carded() {
         return Err("material shadow is outside card memory");
     }
-    let mut rows = if config.rows.contains(&active) { config.rows } else { [config.rows[0], active] };
-    rows.sort_unstable();
     let address = |row| config.base.checked_add(row).ok_or("material address overflow");
-    let addresses = [address(rows[0])?, address(rows[1])?];
+    let addresses = [address(rows[0])?, address(rows[1])?, address(rows[2])?];
     if addresses.iter().any(|&address| shadow.offset_in(address).is_none() || shadow.left(address) < ROW_BYTES as u64) {
         return Err("material rows are outside the bound shadow");
     }
     let offsets = addresses.map(|address| shadow.offset(address));
     let present = PRESENT.load(Relaxed);
-    if present == 0 || LAST.fetch_max(present, Relaxed) >= present {
+    if !SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).take(present, active) {
         return Ok(None);
     }
     let readback = crate::host::host_made().and_then(|host| host.read_back_buffer(BYTES as u64)).ok_or("no material readback buffer")?;
@@ -132,7 +156,9 @@ pub(crate) fn record(
     let written = shadow.written();
     let cpu = Arc::new(Mutex::new(Cpu::default()));
     let submitted = cpu.clone();
-    list.defer_host_read(addresses[0] as usize, (addresses[1] - addresses[0]) as usize + ROW_BYTES, move || {
+    let first = addresses[0].min(addresses[1]);
+    let last = addresses[0].max(addresses[2]);
+    list.defer_host_read(first as usize, (last - first) as usize + ROW_BYTES, move || {
         let guest = addresses.map(|address| read_words(address as *const u8));
         let mirror = offsets.map(|offset| read_words(shadow.card_data().wrapping_add(offset as usize)));
         let mut raw = [0; 4];
@@ -159,7 +185,7 @@ impl Probe {
         if mapped.is_null() {
             return;
         }
-        let gpu = [words(&bytes[..ROW_BYTES]), words(&bytes[ROW_BYTES..])];
+        let gpu: [Words; SAMPLE_ROWS] = std::array::from_fn(|i| words(&bytes[i * ROW_BYTES..][..ROW_BYTES]));
         let cpu = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!(
             near_present = self.present, shadow = self.shadow, slot = self.slot,
@@ -168,5 +194,32 @@ impl Probe {
             guest = format_args!("{:08x?}", cpu.guest), mirror = format_args!("{:08x?}", cpu.mirror),
             gpu = format_args!("{gpu:08x?}"), "character material rows"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_ACTIVE_ROWS, PresentRows};
+
+    #[test]
+    fn distinct_active_rows_are_sampled_in_one_present() {
+        let mut sample = PresentRows { present: 0, rows: Vec::new() };
+        assert!(!sample.take(0, 0x2d00));
+        assert!(sample.take(10, 0x2d00));
+        assert!(sample.take(10, 0x5a00));
+        assert!(!sample.take(10, 0x2d00));
+        assert!(sample.take(11, 0xa500));
+        assert!(!sample.take(10, 0x3c00));
+        assert!(sample.take(11, 0x2d00));
+    }
+
+    #[test]
+    fn sample_budget_reopens_at_the_next_present() {
+        let mut sample = PresentRows { present: 0, rows: Vec::new() };
+        for row in 0..MAX_ACTIVE_ROWS as u64 {
+            assert!(sample.take(10, row * 4));
+        }
+        assert!(!sample.take(10, MAX_ACTIVE_ROWS as u64 * 4));
+        assert!(sample.take(11, MAX_ACTIVE_ROWS as u64 * 4));
     }
 }

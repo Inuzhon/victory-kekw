@@ -6982,9 +6982,6 @@ impl State {
         if base != config.base {
             return Err("other material buffer");
         }
-        if config.rows[1].checked_add(16).is_none_or(|end| end > material_size) {
-            return Err("material SRV does not cover both offsets");
-        }
         let constants = table(9).and_then(|table| table.checked_add(56 * 4)).and_then(crate::descriptor::view);
         let Some(View::Constant(cbv, size)) = constants else { return Err("no material selector CBV") };
         if size < 32 {
