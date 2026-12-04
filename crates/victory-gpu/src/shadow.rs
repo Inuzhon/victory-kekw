@@ -8878,8 +8878,8 @@ pub(crate) fn changes() -> u64 {
 const FOUND_MOST: usize = 1024;
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
-/// answer.
-type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+/// registered copy, or `None` when no registered buffer covered the range.
+type Found = (u64, u64, u64, Option<std::sync::Weak<Shadow>>);
 
 thread_local! {
     /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
@@ -8894,33 +8894,46 @@ fn quick_find() -> bool {
     crate::toggled!("VICTORY_QUICK_FIND")
 }
 
+/// Also remembers repeated misses in the registered buffer table.
+fn quick_find_misses() -> bool {
+    crate::asked_for!("VICTORY_QUICK_FIND_MISSES")
+}
+
 fn found_at(address: u64, len: u64) -> usize {
     let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (h >> 54) as usize % FOUND_MOST
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
-fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+fn found(address: u64, len: u64) -> Option<BufferHit> {
     let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
-    let shadow = FOUND.with(|f| {
+    let hit = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
-        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        if (*a, *n, *at) != (address, len, changed) {
+            return None;
+        }
+        match shadow {
+            Some(shadow) => Some(BufferHit::Found(Some(shadow.upgrade()?))),
+            None => Some(BufferHit::Miss),
+        }
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    if matches!(hit, BufferHit::Found(_)) {
+        // Whoever takes the map to let a copy go that nobody holds finds it held
+        // now, or had counted before: then it is not handed out.
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(hit)
 }
 
 /// Remembers an answer given while `changed` was the count.
-fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+fn remember(address: u64, len: u64, changed: u64, shadow: Option<&Arc<Shadow>>) {
     FOUND.with(|f| {
         let mut f = f.borrow_mut();
         if f.is_empty() {
-            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+            f.resize_with(FOUND_MOST, || (0, 0, 0, None));
         }
-        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+        f[found_at(address, len)] = (address, len, changed, shadow.map(Arc::downgrade));
     });
 }
 
@@ -9245,8 +9258,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 
 fn lookup_buffer(address: u64, len: u64) -> BufferHit {
     let quick = quick_find();
-    if quick && let Some(shadow) = found(address, len) {
-        return BufferHit::Found(Some(shadow));
+    if quick && let Some(hit) = found(address, len) {
+        return hit;
     }
     let Some(end) = address.checked_add(len.max(1)) else {
         return BufferHit::Found(None);
@@ -9258,12 +9271,17 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), Some(shadow));
                 }
                 return BufferHit::Found(Some(shadow.clone()));
             }
             Some(_) => {}
             None => {
+                if quick && quick_find_misses() {
+                    // This only describes the registered buffers. Loose windows still
+                    // go through their own lookup with the caller's current policy.
+                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), None);
+                }
                 return BufferHit::Miss;
             }
         }
@@ -11705,6 +11723,61 @@ mod root_cbv_tests {
 #[cfg(test)]
 mod buffer_lookup_tests {
     use super::*;
+
+    #[test]
+    fn a_remembered_miss_expires_when_a_buffer_is_registered() {
+        let start = 0x7c00_0000_0000;
+        let address = start + 128;
+        let len = 64;
+        assert!(matches!(lookup_buffer(address, len), BufferHit::Miss));
+        {
+            let _registry = buffers_read();
+            remember(address, len, changes(), None);
+            assert!(matches!(found(address, len), Some(BufferHit::Miss)));
+            assert!(found(address, len + 1).is_none());
+        }
+
+        register(0x7c00_0001, start, 256);
+        let memo_expired = found(address, len).is_none();
+        let registered = extent(address);
+        unregister(0x7c00_0001, start);
+
+        assert!(memo_expired);
+        assert_eq!(registered, Some((start, 256)));
+        assert!(matches!(lookup_buffer(address, len), BufferHit::Miss));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn registered_buffer_miss_cost() {
+        use std::{hint::black_box, time::Instant};
+
+        const BASE: u64 = 0x7b00_0000_0000;
+        const BUFFERS: usize = 1 << 15;
+        const LOOKUPS: usize = 1 << 20;
+
+        for i in 0..BUFFERS {
+            register(i + 1, BASE + i as u64 * 4096, 1024);
+        }
+        for (name, count) in [("repeated", 256), ("streaming", BUFFERS)] {
+            let addresses: Vec<_> = (0..count)
+                .map(|i| BASE + ((i * 127) % BUFFERS) as u64 * 4096 + 2048)
+                .collect();
+            for &address in &addresses {
+                assert!(matches!(lookup_buffer(address, 64), BufferHit::Miss));
+            }
+            let start = Instant::now();
+            for &address in addresses.iter().cycle().take(LOOKUPS) {
+                black_box(lookup_buffer(black_box(address), 64));
+            }
+            let ns = start.elapsed().as_nanos() as f64 / LOOKUPS as f64;
+            let memo_misses = quick_find() && quick_find_misses();
+            eprintln!("{name}: {ns:.2} ns/lookup (memo_misses={memo_misses}, {LOOKUPS} lookups)");
+        }
+        for i in 0..BUFFERS {
+            unregister(i + 1, BASE + i as u64 * 4096);
+        }
+    }
 
     #[test]
     fn find_reaches_covering_buffer_past_many_inner_buffers() {
