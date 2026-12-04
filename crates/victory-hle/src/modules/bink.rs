@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -287,9 +288,22 @@ wrapper!(should_skip, 2, 0);
 wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
-wrapper!(do_frame_async_wait, 6, 1);
 wrapper!(next_frame, 7, 0);
 wrapper!(goto, 8, 0);
+
+extern "system" fn do_frame_async_wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        // The title can keep polling a skipped movie after entering the world.
+        // Pace this synthetic completion outside the movie lock when requested.
+        static PACE: OnceLock<bool> = OnceLock::new();
+        if *PACE.get_or_init(|| std::env::var_os("VICTORY_BINK_SKIP_PACE").is_some_and(|v| v == "1")) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        return 1;
+    }
+    victory_gpu::streamline::note_bink_movie();
+    forward(6, movie, a, b, c)
+}
 
 /// `BinkCopyToBuffer(movie, dest, pitch, height, x, y, flags)` and
 /// `BinkCopyToBufferRect(movie, dest, pitch, height, x, y, src x, src y,
@@ -431,6 +445,7 @@ mod tests {
         let next = bind(Mode::NotLooping, dll, "BinkNextFrame", dll_next);
         let close = bind(Mode::NotLooping, dll, "BinkClose", dll_close);
         let do_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncMulti", dll_wait);
+        let wait_async = bind(Mode::NotLooping, dll, "BinkDoFrameAsyncWait", dll_wait);
         // The same wrapper now serves the not-skipping mode.
         bind(Mode::NotLooping, dll, "BinkWait", dll_wait);
         assert_ne!(wait as usize, dll_wait as *const () as usize);
@@ -447,6 +462,7 @@ mod tests {
         assert_eq!(wait(intro_ptr, 0, 0, 0), 0);
         assert_eq!((intro.frame_num, intro.last_frame_num), (300, 300));
         assert_eq!(do_async(intro_ptr, 0, 0, 0), 1);
+        assert_eq!(wait_async(intro_ptr, 0, 0, 0), 1);
         assert_eq!(next(intro_ptr, 0, 0, 0), 0);
         assert_eq!(intro.frame_num, 300);
         assert_eq!(CALLS.load(Ordering::Relaxed), 0);
@@ -455,9 +471,10 @@ mod tests {
         let mut menu = movie(120, WILL_LOOP);
         let menu_ptr: *mut Movie = &mut *menu;
         assert_eq!(wait(menu_ptr, 0, 0, 0), 7);
+        assert_eq!(wait_async(menu_ptr, 0, 0, 0), 7);
         next(menu_ptr, 0, 0, 0);
         assert_eq!(menu.frame_num, 2);
-        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
 
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
