@@ -13,6 +13,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(any(windows, test))]
+mod places;
+#[cfg(any(windows, test))]
 mod slots;
 
 thread_local! {

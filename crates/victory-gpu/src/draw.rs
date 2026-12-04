@@ -3171,12 +3171,8 @@ impl State {
                     }
                     if srv && matches!(slot, victory_shader::emit::SLOT_TABLE_STRIDES | victory_shader::emit::SLOT_VIEW_ADDRESSES) {
                         // Reading descriptor metadata does not need the underlying buffers uploaded.
-                        let offset = if slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
-                            crate::descriptor::host::VIEW_ADDRESSES_OFFSET
-                        } else {
-                            0
-                        };
-                        match self.heap_strides(list).map(|gpu| gpu + offset) {
+                        let addresses = slot == victory_shader::emit::SLOT_VIEW_ADDRESSES;
+                        match self.heap_strides(list, addresses) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {
@@ -3682,7 +3678,7 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&self, list: &HostList, addresses: bool) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -3697,7 +3693,7 @@ impl State {
         {
             list.keep(buffer);
         }
-        Some(gpu)
+        if addresses { host.view_addresses_gpu() } else { Some(gpu) }
     }
 
     /// Ensures textures claimed by background copy-queue uploads

@@ -13,15 +13,19 @@ use victory_trace::tracy::streaming::{self, Count};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::places::Places;
 use super::slots::DynamicSlots;
 use super::{VIEW_TAG, View, view_at};
 #[cfg(feature = "diagnostics")]
 use crate::capture::dlss::slots as slot_history;
 use crate::host::host;
 
-/// The stride words occupy the start of the upload buffer. The aligned tail
-/// is bound as its own root SRV when a shader reads guest view addresses.
-pub(crate) const VIEW_ADDRESSES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+/// Shader-generated place lookups start right after the stride words.
+const VIEW_PLACES_OFFSET: u64 = victory_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+fn view_addresses_offset(remapped: bool) -> u64 {
+    VIEW_PLACES_OFFSET * if remapped { 2 } else { 1 }
+}
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -186,6 +190,8 @@ pub(crate) struct HostHeap {
     /// them are not null.
     raw: u32,
     twins: Vec<std::sync::atomic::AtomicBool>,
+    /// Maps title indices to a smaller physical heap, when enabled.
+    places: Option<Places>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
     written: Vec<std::sync::atomic::AtomicU32>,
@@ -233,8 +239,8 @@ pub(crate) struct HostHeap {
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
-    /// its GPU address and its mapping.
+    /// `SLOT_STRIDES_COUNT` dwords, optional physical places, then the
+    /// guest view addresses. Also holds its GPU address and CPU mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
     strides_wb: bool,
     /// Title slots with a nonzero guest address, including views whose
@@ -3159,7 +3165,16 @@ pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
             return None;
         }
         let mut bytes = vec![0u8; n as usize * 32];
-        crate::host::read_into(host.cpu(at).ptr as *const u8, &mut bytes).then_some((at, bytes, end))
+        if host.places.is_some() {
+            for (offset, out) in bytes.chunks_exact_mut(32).enumerate() {
+                if !crate::host::read_into(host.cpu_at(host.view_place(at + offset as u32)).ptr as *const u8, out) {
+                    return None;
+                }
+            }
+        } else if !crate::host::read_into(host.cpu_at(at).ptr as *const u8, &mut bytes) {
+            return None;
+        }
+        Some((at, bytes, end))
     })?
 }
 
@@ -3353,6 +3368,12 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
+        if views == PORTABLE_VIEWS && !twins && std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1") {
+            tracing::info!(views, "host view indices are placed through a table");
+            victory_shader::emit::set_view_remap(true);
+            victory_shader::emit::set_view_heap_limit(victory_shader::emit::SLOT_STRIDES_COUNT - 1);
+            return;
+        }
         tracing::info!(
             views,
             raw_twins = twins,
@@ -3487,8 +3508,11 @@ impl HostHeap {
         if !sampler && null_override.is_none() {
             probe_view_limit();
         }
+        let remap = !sampler && null_override.is_none() && victory_shader::emit::view_remap();
         let null = if sampler {
             0
+        } else if remap {
+            PORTABLE_VIEWS - 1
         } else {
             null_override.unwrap_or_else(victory_shader::emit::view_heap_limit)
         };
@@ -3502,7 +3526,26 @@ impl HostHeap {
         } else {
             dynamic_slots(count, null, requested_dynamic)
         };
-        let (heap, count, size) = if null == 0 {
+        let places = if remap {
+            let limit = victory_shader::emit::SLOT_STRIDES_COUNT - 1;
+            if count.checked_add(extra).is_none_or(|end| end > limit) {
+                tracing::warn!(count, dynamic = extra, limit, "logical view heap exceeds the placement table");
+                return None;
+            }
+            Some(Places::new(count, extra, null)?)
+        } else {
+            None
+        };
+        let (heap, count, size) = if remap {
+            let size = null + 1;
+            match make(size) {
+                Ok(heap) => (heap, count, size),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, "no remapped host descriptor heap");
+                    return None;
+                }
+            }
+        } else if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
@@ -3544,21 +3587,16 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let (strides, strides_wb) = (!sampler)
             .then(|| {
-                // Header, one address per fitted title slot, and a null sentinel.
-                let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
+                // Header, one address per logical title slot, and a null sentinel.
+                let addresses = view_addresses_offset(remap);
+                let bytes = addresses + (u64::from(count) + 2) * 8;
                 let (buffer, data, wb) = host.upload_buffer_maybe_wb(bytes, crate::host::scratch_wb(host))?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
-                    data.add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>().write(u64::from(count));
+                    data.add(addresses as usize).cast::<u64>().write(u64::from(count));
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "view strides and guest addresses by heap slot".to_owned());
@@ -3566,6 +3604,10 @@ impl HostHeap {
             })
             .flatten()
             .map_or((None, false), |(s, wb)| (Some(s), wb));
+        if remap && strides.is_none() {
+            tracing::warn!(count, "no upload buffer for remapped descriptor indices");
+            return None;
+        }
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let kept_id_count = if !sampler && crate::asked_for!("VICTORY_QUICK_KEEP") {
             static NOTICE: std::sync::Once = std::sync::Once::new();
@@ -3587,8 +3629,9 @@ impl HostHeap {
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            places,
             #[cfg(feature = "diagnostics")]
-            written: (0..if sampler || !crate::book::on() { 0 } else { size })
+            written: (0..if sampler || !crate::book::on() { 0 } else { size.max(count + extra) })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
@@ -3639,7 +3682,21 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+            if remap {
+                return None;
+            }
         }
+        if remap {
+            for index in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
+                h.publish_view_place(index);
+            }
+        }
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
     }
@@ -3683,7 +3740,7 @@ impl HostHeap {
                 }
                 while done < end {
                     let n = BLOCK.min(end - done);
-                    host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                    host.device.CopyDescriptorsSimple(n, self.cpu_at(done), start, kind);
                     done += n;
                 }
             }
@@ -3817,6 +3874,14 @@ impl HostHeap {
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
         self.strides.as_ref().map(|s| s.1)
+    }
+
+    fn addresses_offset(&self) -> usize {
+        view_addresses_offset(self.places.is_some()) as usize
+    }
+
+    pub(crate) fn view_addresses_gpu(&self) -> Option<u64> {
+        self.strides_gpu().map(|gpu| gpu + self.addresses_offset() as u64)
     }
 
     /// The table's buffer, for a list to hold.
@@ -4977,6 +5042,9 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
+        if kept.is_none() {
+            self.release_view_place(index);
+        }
         self.keep(index, kept);
         #[cfg(feature = "diagnostics")]
         self.after_slot_publish(index, before, [0, 0], _reason, 0);
@@ -5453,10 +5521,10 @@ impl HostHeap {
         // and entries are aligned u64s. The final null entry is never written.
         unsafe {
             if self.strides_wb {
-                let table = (*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<std::sync::atomic::AtomicU64>();
+                let table = (*data as *const u8).add(self.addresses_offset()).cast::<std::sync::atomic::AtomicU64>();
                 (*table.add(index as usize + 1)).store(address, Ordering::Release);
             } else {
-                let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
+                let table = (*data as *mut u8).add(self.addresses_offset()).cast::<u64>();
                 table.add(index as usize + 1).write_volatile(address);
             }
         }
@@ -5515,7 +5583,7 @@ impl HostHeap {
             {
                 // SAFETY: aligned u64 slot inside write-back mapped strides table.
                 let cur = unsafe {
-                    let table = (*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<std::sync::atomic::AtomicU64>();
+                    let table = (*data as *const u8).add(self.addresses_offset()).cast::<std::sync::atomic::AtomicU64>();
                     (*table.add(index as usize + 1)).load(Ordering::Acquire)
                 };
                 if cur == seen_addr && (seen_addr == 0 || self.addressed.contains(index)) {
@@ -5716,8 +5784,10 @@ impl HostHeap {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
         let Some(host) = host() else { return };
+        let Some(at) = self.cpu_for_write(to) else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { host.device.CopyDescriptorsSimple(1, at, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.publish_view_place(to);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -5725,8 +5795,11 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if self.has_view_place(index) {
+                null_view(self.at(index));
+                self.put(index);
+                self.release_view_place(index);
+            }
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
@@ -5922,7 +5995,7 @@ impl HostHeap {
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: self.gpu + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(self.view_place(index)) * u64::from(self.step),
         }
     }
 
@@ -6045,24 +6118,78 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
-        let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
-            return; // made in place
-        };
-        let kind = if self.sampler {
-            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-        } else {
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-        };
-        // SAFETY: a slot of our heap, and one of this thread's heap slots.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
+        if let Some(from) = staged(self.sampler, which) {
+            let (Some(host), Some(at)) = (host(), self.cpu_for_write(to)) else { return };
+            let kind = if self.sampler {
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+            } else {
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+            };
+            // SAFETY: a slot of our heap, and one of this thread's heap slots.
+            unsafe { host.device.CopyDescriptorsSimple(1, at, from, kind) };
+        }
+        self.publish_view_place(to);
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        // Lists already sent read the slot as it is: new memory a view
-        // could show is waited for first (`VICTORY_RESIDENT_LATER`).
+        self.cpu_for_write(index)
+            .unwrap_or_else(|| self.cpu_at(self.places.as_ref().expect("only remapped heaps exhaust places").sink()))
+    }
+
+    fn cpu_for_write(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let at = if let Some(places) = &self.places {
+            if let Some(at) = places.claim(index) {
+                at
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(index, "no free place for a title descriptor; it reads null"));
+                return None;
+            }
+        } else {
+            index
+        };
+        // New memory the descriptor could show must be resident first.
         crate::host::settle();
+        Some(self.cpu_at(at))
+    }
+
+    fn cpu_at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
+        }
+    }
+
+    fn has_view_place(&self, index: u32) -> bool {
+        self.places.as_ref().is_none_or(|places| places.get(index).is_some())
+    }
+
+    fn view_place(&self, index: u32) -> u32 {
+        self.places.as_ref().map_or(index, |places| places.get(index).unwrap_or_else(|| places.null()))
+    }
+
+    fn publish_view_place(&self, index: u32) {
+        if self.places.is_some() {
+            self.write_view_place(index, self.view_place(index));
+        }
+    }
+
+    fn release_view_place(&self, index: u32) {
+        if let Some(places) = &self.places {
+            places.release(index, || self.write_view_place(index, places.null()));
+        }
+    }
+
+    fn write_view_place(&self, index: u32, at: u32) {
+        if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides {
+            // SAFETY: the placement table starts right after the strides
+            // in this heap's upload buffer. Each entry is one aligned word.
+            unsafe {
+                let table = (*data as *mut u8).add(VIEW_PLACES_OFFSET as usize).cast::<std::sync::atomic::AtomicU32>();
+                (*table.add(index as usize)).store(at, Ordering::Release);
+            }
         }
     }
 
@@ -6410,6 +6537,15 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
+            if kept.is_none() && stand_in.is_none() {
+                self.release_view_place(index);
+            }
+            // A full placement pool means a null read for this write, not
+            // a permanently mirrored descriptor. Try again on the next use.
+            let pending_place = (kept.is_some() || stand_in.is_some()) && !self.has_view_place(index);
+            if pending_place {
+                self.made.set(index, 0);
+            }
             #[cfg(feature = "diagnostics")]
             let reason = if waiting.is_some() {
                 "mirror_wait_texture"
@@ -6427,7 +6563,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.record_slot_publish(index, before, [handle, key], reason, 0, old_mip_resource.as_ref());
             self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, if later || pending_place { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -11654,7 +11790,7 @@ void main() {
             assert!(index <= heap.count as usize + 1);
             // SAFETY: header, title slots and sentinel in the mapped upload buffer.
             unsafe {
-                ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+                ((*data as *const u8).add(heap.addresses_offset()) as *const u64)
                     .add(index).read_volatile()
             }
         };
@@ -11753,7 +11889,7 @@ void main() {
         let Some(heap) = HostHeap::new(false, 2) else { return };
         let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
         let entry = |index: usize| unsafe {
-            ((*data as *const u8).add(VIEW_ADDRESSES_OFFSET as usize) as *const u64)
+            ((*data as *const u8).add(heap.addresses_offset()) as *const u64)
                 .add(index)
                 .read_volatile()
         };
@@ -11893,6 +12029,45 @@ void main() {
         assert_eq!(capped.dynamic, PORTABLE_DYNAMIC_CAP);
         assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP);
         assert_eq!(capped.dynamic(PORTABLE_DYNAMIC_CAP), Some(capped.count));
+    }
+
+    #[test]
+    #[ignore = "requires an idle capped adapter with VICTORY_VIEW_REMAP=1"]
+    fn remapped_heap_keeps_high_view_places_separate_from_guest_addresses() {
+        let host = host().expect("a D3D12 device");
+        let heap = HostHeap::new(false, 1_245_184).expect("a remapped view heap");
+        let places = heap.places.as_ref().expect("VICTORY_VIEW_REMAP=1 on a capped adapter");
+        assert_eq!(heap.count(), 1_245_184);
+        let index = 1_210_000;
+        let guest = 0x0000_1234_5678_9000u64;
+        let (_, _, data) = heap.strides.as_ref().expect("mapped view metadata");
+        let placed = || unsafe {
+            // SAFETY: index falls inside the mapped placement table, which
+            // writes and reads this entry as the same aligned atomic word.
+            let table = (*data as *const u8).add(VIEW_PLACES_OFFSET as usize).cast::<std::sync::atomic::AtomicU32>();
+            (*table.add(index as usize)).load(Ordering::Acquire)
+        };
+        let address = || unsafe {
+            // SAFETY: index is a title slot in the heap's guest address table.
+            let table = (*data as *const u8).add(heap.addresses_offset()).cast::<u64>();
+            table.add(index as usize + 1).read_volatile()
+        };
+        assert_eq!(placed(), places.null());
+        heap.write_view_address(index, guest);
+        assert_eq!(placed(), places.null());
+
+        let (buffer, _) = host.upload_buffer(256).expect("test buffer");
+        heap.raw_at(index, &buffer, 0, 256);
+        let physical = placed();
+        assert_ne!(physical, places.null());
+        assert!(physical < PORTABLE_VIEWS);
+        assert_eq!(heap.gpu_handle(index).ptr, heap.gpu + u64::from(physical) * u64::from(heap.step));
+        assert_eq!(address(), guest);
+        assert_eq!(heap.view_addresses_gpu(), heap.strides_gpu().map(|base| base + 2 * VIEW_PLACES_OFFSET));
+
+        heap.make_null(index);
+        assert_eq!(placed(), places.null());
+        assert_eq!(address(), guest);
     }
 
     /// Subprocess regression test running real `HostHeap::new(false, 1_000_000)`
