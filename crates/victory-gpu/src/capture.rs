@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 pub(crate) mod dlss;
+pub(crate) mod material;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -60,6 +61,7 @@ static REQUESTS: RequestedFrames = RequestedFrames {
 
 pub(crate) fn poll_request(presented: u64) {
     dlss::poll_capture_window(presented);
+    material::present(presented);
     static MARKER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let marker = MARKER.get_or_init(|| {
         if crate::switch::on("VICTORY_CAPTURE_ON_REQUEST") {

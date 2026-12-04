@@ -4620,6 +4620,8 @@ struct Deferred {
     #[cfg(feature = "diagnostics")]
     dlss_capture: Vec<crate::capture::dlss::Pair>,
     #[cfg(feature = "diagnostics")]
+    material_probes: Vec<crate::capture::material::Probe>,
+    #[cfg(feature = "diagnostics")]
     gbuffer_capture: Vec<crate::capture::dlss::GBufferSample>,
     #[cfg(feature = "diagnostics")]
     gbuffer_depth: Option<crate::capture::dlss::DepthSample>,
@@ -4708,6 +4710,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         {
             self.dlss_capture.clear();
+            self.material_probes.clear();
             self.gbuffer_capture.clear();
             self.gbuffer_depth = None;
             self.gbuffer_pre_resolve = None;
@@ -7690,10 +7693,11 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     {
-        let (dlss, gbuffer, depth, pre_resolve, third_draw) = {
+        let (dlss, materials, gbuffer, depth, pre_resolve, third_draw) = {
             let mut deferred = list.deferred();
             (
                 std::mem::take(&mut deferred.dlss_capture),
+                std::mem::take(&mut deferred.material_probes),
                 std::mem::take(&mut deferred.gbuffer_capture),
                 deferred.gbuffer_depth.take(),
                 deferred.gbuffer_pre_resolve.take(),
@@ -7702,6 +7706,9 @@ fn read_backs(list: &HostList) {
         };
         for pair in dlss {
             crate::capture::dlss::finished(pair);
+        }
+        for material in materials {
+            material.finished();
         }
         crate::capture::dlss::finished_gbuffer(gbuffer);
         if let Some(sample) = depth {
@@ -12881,6 +12888,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn keep_dlss_capture(&self, pair: crate::capture::dlss::Pair) {
         self.deferred().dlss_capture.push(pair);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_material_probe(&self, sample: crate::capture::material::Probe) {
+        self.deferred().material_probes.push(sample);
     }
 
     #[cfg(feature = "diagnostics")]

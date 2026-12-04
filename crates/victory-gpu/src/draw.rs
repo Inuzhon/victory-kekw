@@ -3058,6 +3058,15 @@ impl State {
                     {
                         self.skin_heap_base = values.get(8).copied();
                     }
+                    if !compute && stage.shader.hash.as_str() == "94d281151ca58b4f"
+                        && let Some(config) = crate::capture::material::config()
+                    {
+                        match self.material_probe(list, config, stage, values) {
+                            Ok(Some(probe)) => list.keep_material_probe(probe),
+                            Ok(None) => {},
+                            Err(reason) => crate::capture::material::skipped(reason),
+                        }
+                    }
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -6948,6 +6957,49 @@ impl State {
                 "skinning buffer keeps WC copy-back (VICTORY_DIAG_SKIN_WRITEBACK)"
             );
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn material_probe(
+        &self,
+        list: &HostList,
+        config: &crate::capture::material::Config,
+        stage: &crate::pipeline::host::Stage,
+        values: &[u32],
+    ) -> Result<Option<crate::capture::material::Probe>, &'static str> {
+        use crate::capture::material;
+        let roots = self.roots_ref(false);
+        let table = |index| {
+            let data = stage.translated().host.user_data.iter().find(|word| word.index == index && word.root == RootType::Table)?;
+            match roots.get(usize::from(data.slot))? {
+                Root::Table(handle) => Some(*handle),
+                _ => None,
+            }
+        };
+        let bindings = table(8).ok_or("material table root unavailable")?;
+        let view = bindings.checked_add(160 * 4).and_then(crate::descriptor::view).ok_or("no material SRV")?;
+        let (shadow, base, material_size) = crate::descriptor::host::buffer_copy(&view).ok_or("no shadow for material SRV")?;
+        if base != config.base {
+            return Err("other material buffer");
+        }
+        if config.rows[1].checked_add(16).is_none_or(|end| end > material_size) {
+            return Err("material SRV does not cover both offsets");
+        }
+        let constants = table(9).and_then(|table| table.checked_add(56 * 4)).and_then(crate::descriptor::view);
+        let Some(View::Constant(cbv, size)) = constants else { return Err("no material selector CBV") };
+        if size < 32 {
+            return Err("material selector CBV too small");
+        }
+        // The translated shader uses the actual host root constant. Compare
+        // the shown COM object so two copies of the same title bytes cannot
+        // be mistaken for each other.
+        let heap = self.heap_of(bindings).and_then(|heap| heap.host()).ok_or("host view heap unavailable")?;
+        let limit = heap.count().checked_sub(1).ok_or("empty host view heap")?;
+        let slot = (values.get(8).ok_or("material host root constant unavailable")?.wrapping_add(160 * 4) >> 5).min(limit);
+        if heap.shown(slot).ok_or("host slot has no retained buffer")?.as_raw() != shadow.buffer.as_raw() {
+            return Err("host slot points at a different shadow");
+        }
+        material::record(list, config, shadow, (slot, cbv.checked_add(28).ok_or("selector address overflow")?), material_size)
     }
 
     #[cfg(feature = "diagnostics")]
