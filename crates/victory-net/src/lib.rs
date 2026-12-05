@@ -48,7 +48,7 @@ pub use session::{
     start_client, start_host,
 };
 pub use snapshot::{FLAG_IN_VEHICLE, FLAG_JUMPING, FLAG_RUNNING, MovementSnapshot, SnapshotStore, SnapshotUpdate};
-pub use vehicle::{Seat, SeatDenied, VehicleAuthority, VehicleGrant, VehicleId, VehiclePose};
+pub use vehicle::{Seat, SeatDenied, VehicleAuthority, VehicleGrant, VehicleId, VehiclePose, VehicleSnapshot};
 pub use vehicle_link::VehicleLink;
 
 /// Largest number of players a private session admits, the host included.

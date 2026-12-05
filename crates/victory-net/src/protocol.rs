@@ -131,6 +131,19 @@ pub(crate) enum Message {
     Bye {
         reason: u8,
     },
+    Vehicle {
+        vehicle: u32,
+        model: u32,
+        generation: u64,
+        driver: PlayerId,
+        seats: [Option<PlayerId>; 4],
+        origin: [f32; 3],
+        origin_heading: f32,
+        position: [f32; 3],
+        velocity: [f32; 3],
+        heading: f32,
+        time_ms: u32,
+    },
 }
 
 impl Message {
@@ -146,6 +159,7 @@ impl Message {
             Self::Ping { .. } => 8,
             Self::Pong { .. } => 9,
             Self::Bye { .. } => 10,
+            Self::Vehicle { .. } => 11,
         }
     }
 
@@ -351,6 +365,56 @@ impl Message {
             10 => Ok(Self::Bye {
                 reason: reader.u8()?,
             }),
+            11 => {
+                let vehicle = reader.u32()?;
+                let model = reader.u32()?;
+                let generation = reader.u64()?;
+                let driver = PlayerId(reader.u16()?);
+                if vehicle == 0 || model == 0 || generation == 0 || driver.is_none() {
+                    return Err(FrameError::InvalidValue("vehicle identity is incomplete"));
+                }
+                let mut seats = [None; 4];
+                for seat in &mut seats {
+                    let id = reader.u16()?;
+                    *seat = (id != 0).then_some(PlayerId(id));
+                }
+                let mut origin = [0.0f32; 3];
+                for value in &mut origin {
+                    *value = reader.f32()?;
+                }
+                let origin_heading = reader.f32()?;
+                let mut position = [0.0f32; 3];
+                for value in &mut position {
+                    *value = reader.f32()?;
+                }
+                let mut velocity = [0.0f32; 3];
+                for value in &mut velocity {
+                    *value = reader.f32()?;
+                }
+                let heading = reader.f32()?;
+                let time_ms = reader.u32()?;
+                if origin.iter().chain(position.iter()).any(|value| !value.is_finite())
+                    || velocity.iter().any(|value| !value.is_finite())
+                    || !origin_heading.is_finite()
+                    || !heading.is_finite()
+                {
+                    return Err(FrameError::InvalidValue("vehicle pose is not finite"));
+                }
+
+                Ok(Self::Vehicle {
+                    vehicle,
+                    model,
+                    generation,
+                    driver,
+                    seats,
+                    origin,
+                    origin_heading,
+                    position,
+                    velocity,
+                    heading,
+                    time_ms,
+                })
+            }
             other => Err(FrameError::BadKind(other)),
         }
     }
@@ -487,6 +551,39 @@ impl Writer {
                 self.u32(*client_ms);
             }
             Message::Bye { reason } => self.u8(*reason),
+            Message::Vehicle {
+                vehicle,
+                model,
+                generation,
+                driver,
+                seats,
+                origin,
+                origin_heading,
+                position,
+                velocity,
+                heading,
+                time_ms,
+            } => {
+                self.u32(*vehicle);
+                self.u32(*model);
+                self.u64(*generation);
+                self.u16(driver.0);
+                for seat in seats {
+                    self.u16(seat.map_or(0, |player| player.0));
+                }
+                for value in origin {
+                    self.f32(*value);
+                }
+                self.f32(*origin_heading);
+                for value in position {
+                    self.f32(*value);
+                }
+                for value in velocity {
+                    self.f32(*value);
+                }
+                self.f32(*heading);
+                self.u32(*time_ms);
+            }
         }
         Ok(())
     }
@@ -772,6 +869,24 @@ mod tests {
                 seq: 0,
                 message: Message::Bye {
                     reason: leave::QUIT,
+                },
+            },
+            Frame {
+                generation: SessionId(42),
+                sender: PlayerId::NONE,
+                seq: 0,
+                message: Message::Vehicle {
+                    vehicle: 1,
+                    model: 3098136493,
+                    generation: 2,
+                    driver: PlayerId(1),
+                    seats: [Some(PlayerId(2)), None, None, None],
+                    origin: [10.0, 20.0, 3.0],
+                    origin_heading: 45.0,
+                    position: [11.0, 20.0, 3.0],
+                    velocity: [1.0, 0.0, 0.0],
+                    heading: 45.0,
+                    time_ms: 500,
                 },
             },
         ];

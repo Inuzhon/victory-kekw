@@ -44,6 +44,20 @@ impl Seat {
     }
 }
 
+/// One vehicle as the session publishes it. The host owns the seats; the
+/// client uses `origin` and `model` to find the same saved car locally.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleSnapshot {
+    pub id: VehicleId,
+    pub model: u32,
+    pub generation: u64,
+    pub driver: PlayerId,
+    pub seats: [Option<PlayerId>; 4],
+    pub origin: [f32; 3],
+    pub origin_heading: f32,
+    pub pose: VehiclePose,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VehiclePose {
     pub position: [f32; 3],
