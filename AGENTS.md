@@ -24,7 +24,7 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 - `victory run --execute` (`apps/victory/src/run.rs:106`): CPU check → `Config::load` → `streamline::Asked::from_env` → `victory_loader::prepare` (rewrites the PE: clears `FORCE_INTEGRITY`, zeroes the checksum, neuters the TLS callback and import directory) → `load` (map via `LoadLibraryExW`) → `bind_imports` → `write_sites::apply_asked` → crash reporter → `spawn_main`.
 - **Import resolution order** (`docs/architecture.md`, "Import resolution"): our `victory-hle` registry wins → host DLL if `HostPolicy` allows it → a DLL the title ships → generated stub (`--unimplemented trap` breaks and aborts, `zero` logs once and returns 0).
 - **Console objects are not COM objects.** A "pointer" the title holds is a Rust struct whose first field is a `Table<N>` of raw `extern "system"` fn pointers; `QueryInterface` goes through `object::answer` (`crates/victory-gpu/src/object.rs`). Layouts are `repr(C)` with `const _: () = assert!(size_of::<T>() == N)` checks, and fields the title's inlined code reads stay zero on purpose (`List::put`, `List::reserved`: "all zero, so every inline check fails").
-- **Shaders are translated when the title creates a pipeline**, from the bytes it passes, not from files (`docs/architecture.md:24-26`). `pipeline.rs` hashes the container (blake3) → `shader_cache` → `victory_shader::emit::translate`. Offline `victory translate`/`warm` only pre-fill the same cache.
+- **The title supplies shader bytes at pipeline creation.** Preparing a host pipeline requests the translation through `shader_cache` and calls `victory_shader::emit::translate` on a miss. Offline `victory shaders` warms translations and `victory warm` builds recorded host pipelines.
 - Shader stages: `Container::parse` → `native_programs` (XDAT/XBCH/FSSM, zlib) → `gfx10::decode` → `ir::build` (SSA) → `structure` (removes EXEC: lane masks become per-lane booleans) → `resource::track` (descriptor → root parameter) → `io::raise` → `emit::lower` → DXIL container + optional `dxil.dll` validation.
 - Present path (`crates/victory-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
 
@@ -41,7 +41,8 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 | `crates/victory-shader` | 51K lines: GFX10 → PC DXIL translator |
 | `crates/victory-formats` | texture layouts, BCPack, XMA — **zero dependencies**, platform-level |
 | `crates/victory-pipeline` | `Converter` trait + content-addressed `Cache` |
-| `crates/victory-game` | the only title-specific crate (build identities, SGD5) |
+| [crates/victory-trace](crates/victory-trace/ARCHITECTURE.md) | frame intervals, shader usage, memory and GPU timestamp windows recorded by an optional background writer |
+| `crates/victory-game` | the title's build catalogue, SGD5 containers and prompt glyphs |
 | `xtask`, `.githooks` | asset policy, git hooks |
 | `scripts/`, `*.cmd` | PowerShell/cmd launchers and vendor-SDK fetchers |
 
@@ -80,7 +81,8 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 
 | File | Why it matters |
 |---|---|
-| `docs/architecture.md` | the authoritative 99-line overview; read it before any cross-crate change |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | find a task's owning crate, its entry points and focused tests |
+| [docs/architecture.md](docs/architecture.md) | runtime design, import resolution and shader data flow across crates |
 | `docs/asset-policy.md`, `xtask/src/policy.rs` | what may exist in the repo — the policy source is the authority |
 | `apps/victory/src/main.rs` | the clap `Command` enum (`:198`); doc comments are the `--help` text |
 | `crates/victory-core/src/config.rs` | `Config::load`: env > `victory.toml` (`VICTORY_CONFIG`) > defaults |

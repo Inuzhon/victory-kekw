@@ -1,5 +1,8 @@
 # Architecture
 
+For a directory map, crate entry points and focused checks, see the
+[source map](../ARCHITECTURE.md).
+
 ```
  user's files (outside repo)             VIctory
  ───────────────────────────             ─────────────────────────────────────────
@@ -21,9 +24,11 @@
                                          victory-shader ◄─► cache_dir
 ```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
-passes, wherever it loaded them from (executable, archive, memory).
-Converting them ahead of time from files is only a warm-up.
+The title supplies shader bytes when it creates a pipeline, wherever it loaded
+them from (executable, archive, memory). When preparing a host pipeline, the
+GPU layer reuses a cached translation or asks the translator for DXIL.
+`victory shaders` pre-fills the translation cache. `victory warm` prepares
+recorded host pipelines.
 
 ## Crates
 
@@ -42,8 +47,9 @@ Converting them ahead of time from files is only a warm-up.
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
-Everything except `victory-game` is platform-level and can be tested with
-any Xbox Series title.
+`victory-game` owns the build catalogue and title formats. Some platform
+modules also have title-specific integrations, including the native mouse
+camera in [victory-hle](../crates/victory-hle/ARCHITECTURE.md).
 
 ## Import resolution
 

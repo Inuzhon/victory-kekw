@@ -18,6 +18,9 @@
 > Many errors already have an answer in
 > [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
 
+Working on the engine? The [source map](ARCHITECTURE.md) traces a frame from
+launch to presentation and links to the README and architecture of each crate.
+
 ## Frame generation: what your card supports
 
 | Your card | Frame generation | Limits |
