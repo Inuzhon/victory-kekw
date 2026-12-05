@@ -29,12 +29,14 @@
 //! ownership, NPCs and vehicles build on the same identities in later cards.
 
 mod build;
+mod motion;
 mod protocol;
 mod reliability;
 mod session;
 mod snapshot;
 
 pub use build::{BuildId, BuildIdError};
+pub use motion::{MotionBuffer, MotionConfig, Pose, PushOutcome};
 pub use protocol::{
     DEFAULT_PORT, FrameError, MAX_DATAGRAM, PROTOCOL_VERSION, PlayerId, PlayerInfo, Rejoin,
     SessionId,
