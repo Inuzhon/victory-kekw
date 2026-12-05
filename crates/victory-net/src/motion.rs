@@ -81,6 +81,7 @@ pub enum PushOutcome {
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
+    player: PlayerId,
     sender_ms: u64,
     position: [f32; 3],
     velocity: [f32; 3],
@@ -149,7 +150,7 @@ impl MotionBuffer {
     }
 
     pub fn push(&mut self, snapshot: MovementSnapshot) -> PushOutcome {
-        if snapshot.player != self.player {
+        if !self.player.is_none() && snapshot.player != self.player {
             return PushOutcome::Stale;
         }
         if let Some(last) = self.last_seq
@@ -194,6 +195,7 @@ impl MotionBuffer {
             }
         }
         let sample = Sample {
+            player: snapshot.player,
             sender_ms,
             position: snapshot.position,
             velocity: snapshot.velocity,
@@ -309,7 +311,7 @@ impl MotionBuffer {
         extrapolated: bool,
     ) -> Pose {
         Pose {
-            player: self.player,
+            player: sample.player,
             position: sample.position,
             velocity: sample.velocity,
             heading: sample.heading,
