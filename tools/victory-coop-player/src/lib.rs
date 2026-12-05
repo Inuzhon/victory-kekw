@@ -394,6 +394,9 @@ struct Avatar {
     ped: EntityRef,
     visible: bool,
     last_pose: Option<Instant>,
+    place: [f32; 3],
+    heading: f32,
+    spawn_at: Instant,
 }
 
 /// A short phrase for the eight sectors around the local player.
@@ -700,12 +703,15 @@ impl MarkerMod {
     ) {
         let loading = game
             .predicate(Native::GetIsLoadingScreenActive)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || game
+                .predicate(Native::IsCinematicCamRendering)
+                .unwrap_or(false);
         if loading {
             if !self.scene_blocked {
                 self.scene_blocked = true;
                 self.despawn_all(game, host, "scene loading");
-                host.log_info(&format!("{MOD_NAME}: scene loading, avatar held back"));
+                host.log_info(&format!("{MOD_NAME}: scene loading or cinematic, avatar held back"));
             }
             return;
         }
@@ -725,10 +731,59 @@ impl MarkerMod {
         {
             self.despawn_avatar(game, host, avatar, "replaced");
         }
+        let mut ready = Vec::new();
+        let mut late = Vec::new();
+        for (player, avatar) in &self.avatars {
+            if !avatar.ped.is_none() {
+                continue;
+            }
+            match game.get_perschar_ped_index(avatar.character) {
+                Ok(ped)
+                    if !ped.is_none() && game.does_entity_exist(ped).unwrap_or(false) =>
+                {
+                    ready.push((*player, ped));
+                }
+                _ if avatar.spawn_at.elapsed() > Duration::from_secs(4) => late.push(*player),
+                _ => {}
+            }
+        }
+        for (player, ped) in ready {
+            if let Some(avatar) = self.avatars.get_mut(&player) {
+                avatar.ped = ped;
+                let _ = game.set_entity_coords_no_offset(
+                    ped,
+                    Vector3 {
+                        x: avatar.place[0],
+                        y: avatar.place[1],
+                        z: avatar.place[2],
+                    },
+                );
+                let _ = game.set_entity_heading(ped, avatar.heading);
+                let _ = game.entity_flag(Native::SetBlockingOfNonTemporaryEvents, ped, true);
+                let _ = game.entity_flag(Native::SetPedKeepTask, ped, true);
+                host.log_info(&format!(
+                    "{MOD_NAME}: avatar {} ped {} appeared",
+                    player.get(),
+                    ped.host_token()
+                ));
+            }
+        }
+        for player in late {
+            if let Some(avatar) = self.avatars.remove(&player) {
+                host.log_info(&format!(
+                    "{MOD_NAME}: avatar {} produced no ped; retrying",
+                    player.get()
+                ));
+                self.despawn_avatar(game, host, avatar, "no ped");
+                self.next_spawn = Instant::now() + Duration::from_secs(1);
+            }
+        }
         let missing: Vec<PlayerId> = self
             .avatars
             .iter()
-            .filter(|(_, avatar)| !game.does_entity_exist(avatar.ped).unwrap_or(false))
+            .filter(|(_, avatar)| {
+                !avatar.ped.is_none() && !game.does_entity_exist(avatar.ped).unwrap_or(false)
+            })
             .map(|(player, _)| *player)
             .collect();
         for player in missing {
@@ -771,6 +826,7 @@ impl MarkerMod {
         }
         if let Some(frame) = frame {
             if let Some(avatar) = self.avatars.get_mut(&frame.peer)
+                && !avatar.ped.is_none()
                 && game.does_entity_exist(avatar.ped).unwrap_or(false)
             {
                 let speed = vector_length(frame.pose.velocity);
@@ -832,17 +888,19 @@ impl MarkerMod {
         for hash in &config.avatars {
             match create_candidate(game, *hash) {
                 Ok(Some((character, ped))) => {
-                    let _ = game.set_entity_coords_no_offset(
-                        ped,
-                        Vector3 {
-                            x: place[0],
-                            y: place[1],
-                            z: place[2],
-                        },
-                    );
-                    let _ = game.set_entity_heading(ped, heading);
-                    let _ = game.entity_flag(Native::SetBlockingOfNonTemporaryEvents, ped, true);
-                    let _ = game.entity_flag(Native::SetPedKeepTask, ped, true);
+                    if !ped.is_none() {
+                        let _ = game.set_entity_coords_no_offset(
+                            ped,
+                            Vector3 {
+                                x: place[0],
+                                y: place[1],
+                                z: place[2],
+                            },
+                        );
+                        let _ = game.set_entity_heading(ped, heading);
+                        let _ = game.entity_flag(Native::SetBlockingOfNonTemporaryEvents, ped, true);
+                        let _ = game.entity_flag(Native::SetPedKeepTask, ped, true);
+                    }
                     self.avatars.insert(
                         peer.id,
                         Avatar {
@@ -851,12 +909,15 @@ impl MarkerMod {
                             hash: *hash,
                             character,
                             ped,
-                            visible: true,
+                            visible: !ped.is_none(),
                             last_pose: None,
+                            place,
+                            heading,
+                            spawn_at: Instant::now(),
                         },
                     );
                     host.log_info(&format!(
-                        "{MOD_NAME}: avatar {} spawned as {hash:#010x} (character {}, ped {})",
+                        "{MOD_NAME}: avatar {} created as {hash:#010x} (character {}, ped {})",
                         peer.id.get(),
                         character.0,
                         ped.host_token()
@@ -878,14 +939,14 @@ impl MarkerMod {
         why: &str,
     ) {
         let forced = game.force_despawn_perschar(avatar.character);
-        let alive = game.does_entity_exist(avatar.ped).unwrap_or(false);
+        let alive = !avatar.ped.is_none() && game.does_entity_exist(avatar.ped).unwrap_or(false);
         let mut method = "force_despawn_perschar";
         if alive {
             method = "delete_ped";
             let _ = game.set_entity_as_no_longer_needed(avatar.ped);
             let _ = game.delete_ped(avatar.ped);
         }
-        let gone = !game.does_entity_exist(avatar.ped).unwrap_or(false);
+        let gone = avatar.ped.is_none() || !game.does_entity_exist(avatar.ped).unwrap_or(false);
         host.log_info(&format!(
             "{MOD_NAME}: avatar {} removed ({why}) by {method}, forced={}, gone={gone}",
             avatar.player.get(),

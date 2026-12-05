@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "victory-net-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Headless victory-net host with a synthetic partner route for one-PC marker and avatar checks"
+
+[dependencies]
+victory-net = { path = "../../crates/victory-net" }
