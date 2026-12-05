@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "victory-coop-avatar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+description = "GTA6-47 probe: create, drive and delete an independent story-character avatar"
+
+[lib]
+name = "victory_coop_avatar"
+crate-type = ["cdylib"]
+
+[dependencies]
+palmhook = { git = "https://github.com/ifBars/palmhook", rev = "36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37" }
+
+[profile.release]
+# The Palmhook helper catches unwinds at the ABI boundary; keep them catchable.
+panic = "unwind"
+debug = "line-tables-only"
