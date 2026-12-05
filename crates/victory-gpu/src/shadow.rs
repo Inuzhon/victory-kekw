@@ -7323,15 +7323,8 @@ impl Shadow {
         }
     }
 
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copy_lock`.
-    fn ranged(&self, from: usize, to: usize) -> u64 {
-        let (slots, memo) = self.ranged_parts(from, to);
-        slots.max(memo)
-    }
-
-    /// [`Shadow::ranged`]: what the two slots say, and what the memo's slot
-    /// of `[from, to)` says (0 where it holds another range, or none).
+    /// The latest time a range holding `[from, to)` was taken whole, from
+    /// the two recent slots and the memo respectively (0: none is known).
     fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
         let held = |slot: &(AtomicUsize, AtomicUsize, AtomicU64)| {
             let a = slot.0.load(Ordering::Relaxed);

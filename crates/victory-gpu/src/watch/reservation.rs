@@ -38,8 +38,12 @@ fn allocation(first: usize) -> Option<(usize, bool)> {
         return None;
     }
     let end = (info.AllocationBase as usize).checked_add(info.RegionSize)? / PAGE;
+    if first >= end {
+        return None;
+    }
     // SAFETY: the call filled the anonymous union. Its first flag is Private.
-    (first < end).then(|| (end, unsafe { info.Anonymous.Flags } & 1 != 0))
+    let flags = unsafe { info.Anonymous.Flags };
+    Some((end, flags & 1 != 0))
 }
 
 fn nearby(first: usize, end: usize, (next, last): (usize, usize)) -> bool {

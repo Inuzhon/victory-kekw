@@ -5404,6 +5404,7 @@ mod tests {
     /// piece must not prevent `ask_rest` from caching the watched piece.
     #[test]
     fn ask_rest_falls_back_per_piece_when_touching_unwatched_neighbour() {
+        let _view = one_view_test();
         // SAFETY: a fresh write-watched allocation and optional touching
         // unwatched allocation, freed at the end.
         let p = unsafe {
@@ -5501,10 +5502,9 @@ mod tests {
 
     /// An asking begun on the thread kept for it is made when it has been
     /// waited for, and a range it did not hold is asked for afterwards.
-    /// (Other tests end the asking that stands at any time: what is looked at
-    /// here is what the askings noted, which stays.)
     #[test]
     fn an_asking_begun_first_is_made_and_more_is_asked_for() {
+        let _view = one_view_test();
         let fresh = || {
             // SAFETY: a fresh write-watched allocation, freed at the end.
             let p = unsafe {
@@ -7336,6 +7336,24 @@ mod ask_holds {
 
     #[test]
     fn asking_kept_fast_path_guards_ask_ahead_and_done() {
+        // A regular GPU submission can end the process-wide asking. Run
+        // this sequence on its own journal so those tests can run in parallel.
+        const CHILD: &str = "VICTORY_TEST_KEPT_ASKING_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::ask_holds::asking_kept_fast_path_guards_ask_ahead_and_done"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the kept-asking test in a child process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };

@@ -5122,7 +5122,7 @@ mod relay_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if seed % 3 == 0 && !held.is_empty() {
+            if seed.is_multiple_of(3) && !held.is_empty() {
                 ring.give_back(held.pop_front().unwrap());
                 continue;
             }
@@ -19238,22 +19238,10 @@ mod refresh_tests {
         }
     }
 
-    /// One submission's asking at a time in this test process, as in the
-    /// layer (one thread prepares them): taken by [`submission`] and by the
-    /// tests that ask as a submission does themselves. (Without it, one
-    /// test's asking ended another's while a third thread of that one was
-    /// refreshing: 4 of 40 runs of these tests with `watch::`'s left a copy
-    /// behind, with every hold of pages, 1 of 40 holding all memory; none
-    /// in 60 of the test alone.)
-    fn one_submission() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
-        let _one = one_submission();
+        let _view = crate::watch::one_view_test();
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -19773,9 +19761,9 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
-                let _one = one_submission();
-                // The submission's one asking, which takes two ranges. (Again
-                // if a submission of another test ended it.)
+                let _view = crate::watch::one_view_test();
+                // A test submitting GPU work can end the asking. Try again
+                // if the lookup misses a range that should still be known.
                 let mut known = false;
                 for _ in 0..100 {
                     crate::watch::ask_once(&[(at, at + len), (region + 7 * PAGE, region + 8 * PAGE)]);
@@ -19962,7 +19950,6 @@ mod refresh_tests {
     #[test]
     fn chunked_nothing_new_with_matches_individual() {
         let _view = crate::watch::one_view_test();
-        let _one = one_submission();
         const STRIDE: usize = 3 * PAGE;
         let watched = title(4 * STRIDE, false);
         let views = title(4 * STRIDE, true);
@@ -20080,7 +20067,6 @@ mod refresh_tests {
     fn refresh_front_zero_arc_matches_and_runs_due() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _view = crate::watch::one_view_test();
-        let _one = one_submission();
         const STRIDE: usize = 2 * PAGE;
         let watched = title(4 * STRIDE, false);
         let views = title(4 * STRIDE, true);
@@ -20191,7 +20177,6 @@ mod refresh_tests {
     #[ignore]
     fn frame_of_refresh_front() {
         let _view = crate::watch::one_view_test();
-        let _one = one_submission();
         let mut random = Random(0x1357_2468_9ACE_BDF1);
         const TOTAL: usize = 1000;
         const WATCHED: usize = 600;

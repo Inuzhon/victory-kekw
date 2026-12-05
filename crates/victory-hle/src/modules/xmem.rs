@@ -1926,16 +1926,10 @@ fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
 }
 
 fn port_on() -> bool {
-    // Unset, the GPU side turns the port on (except on Ampere cards): it is
-    // asked, so the pages are arranged whenever it will open the heap. Read
-    // with the switch alone, unset was off here and on there, and the heap
-    // was never one stretch ("Scattered", 0 MB in place).
-    static ON: LazyLock<bool> = LazyLock::new(|| match parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()) {
-        Some(explicit) => explicit,
-        // Unset: off, as before. Following the GPU side's default (on) put the title's
-    // memory in place, and the card read it over the bus: 2.6-3.3 fps, 300 ms a frame
-    // on the GPU (tb-next2, 2026-11-30), against 18.5-18.9 with it off.
-    None => false,
+    // Arranging the heap by default made the card read it over the bus:
+    // 2.6-3.3 fps (tb-next2, 2026-11-30), against 18.5-18.9 with it off.
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or_default()
     });
     *ON
 }

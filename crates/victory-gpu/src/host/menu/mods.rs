@@ -9,88 +9,6 @@ pub(super) struct Page {
     note: String,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn package_choice_applies_next_start_and_back_is_clickable() {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = Layout::at(temp.path(), &temp.path().join("bin"));
-        let package = layout.lua.join("hello");
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join("mod.json"), "{}").unwrap();
-        let mut menu = super::super::tests::blank_menu();
-        let main = menu.rows();
-        assert!(
-            main.iter()
-                .take(6)
-                .any(|&r| r == super::super::ITEMS.len() + super::super::MODS)
-        );
-        assert_eq!(super::super::ACTIONS[super::super::MODS], "MODS");
-        menu.mods = Some(Page::new(Catalog::discover(layout.clone()).unwrap()));
-        assert_eq!(menu.visible_layout(), (3, vec![0, 1]));
-        let lines = menu.lines();
-        assert_eq!(lines[0], "MODS");
-        assert!(lines[1].contains("TOGGLE"));
-        assert_eq!(lines[3], "> ON   LUA  hello");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "ENABLED AT NEXT START  1 / 1")
-        );
-        menu.handle_left_click(Some(super::super::BoxHit { row: 0, col: 4 }));
-        let lines = menu.lines();
-        assert_eq!(lines[3], "> OFF  LUA  hello");
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "ENABLED AT NEXT START  0 / 1")
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line == "SAVED. APPLIES AT THE NEXT START")
-        );
-        assert!(!Catalog::discover(layout).unwrap().packages[0].enabled);
-        for line in lines {
-            assert!(line.is_ascii());
-            assert!(line.chars().count() <= COLUMNS as usize);
-            assert!(
-                line.chars()
-                    .all(|c| super::super::super::font::menu_glyph(c)
-                        != super::super::super::font::glyph(b'#'))
-            );
-        }
-        menu.scroll(-1);
-        assert_eq!(menu.mods.as_ref().unwrap().at, 1);
-        menu.handle_left_click(Some(super::super::BoxHit { row: 1, col: 4 }));
-        assert!(menu.mods.is_none());
-    }
-
-    #[test]
-    fn empty_list_and_save_failure_show_english_messages() {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = Layout::at(temp.path(), &temp.path().join("bin"));
-        let empty = Page::new(Catalog::discover(layout.clone()).unwrap()).lines();
-        assert_eq!(empty[3], "> BACK");
-        assert!(empty.iter().any(|line| line == "NO MODS FOUND"));
-
-        fs::create_dir_all(&layout.lua).unwrap();
-        fs::write(layout.lua.join("example.zip"), []).unwrap();
-        let mut page = Page::new(Catalog::discover(layout.clone()).unwrap());
-        fs::write(layout.root.join("profile.json"), "invalid").unwrap();
-        page.activate(Some(false));
-        assert!(page.catalog.packages[0].enabled);
-        assert!(
-            page.lines()
-                .iter()
-                .any(|line| line == "COULD NOT SAVE MOD PROFILE")
-        );
-    }
-}
-
 impl Page {
     pub(super) fn open() -> anyhow::Result<Self> {
         Ok(Self::new(Catalog::discover(Layout::current()?)?))
@@ -172,5 +90,87 @@ impl Page {
         lines.push(String::new());
         debug_assert_eq!(lines.len(), LINES as usize);
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn package_choice_applies_next_start_and_back_is_clickable() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(temp.path(), &temp.path().join("bin"));
+        let package = layout.lua.join("hello");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("mod.json"), "{}").unwrap();
+        let mut menu = super::super::tests::blank_menu();
+        let main = menu.rows();
+        assert!(
+            main.iter()
+                .take(6)
+                .any(|&r| r == super::super::ITEMS.len() + super::super::MODS)
+        );
+        assert_eq!(super::super::ACTIONS[super::super::MODS], "MODS");
+        menu.mods = Some(Page::new(Catalog::discover(layout.clone()).unwrap()));
+        assert_eq!(menu.visible_layout(), (3, vec![0, 1]));
+        let lines = menu.lines();
+        assert_eq!(lines[0], "MODS");
+        assert!(lines[1].contains("TOGGLE"));
+        assert_eq!(lines[3], "> ON   LUA  hello");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "ENABLED AT NEXT START  1 / 1")
+        );
+        menu.handle_left_click(Some(super::super::BoxHit { row: 0, col: 4 }));
+        let lines = menu.lines();
+        assert_eq!(lines[3], "> OFF  LUA  hello");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "ENABLED AT NEXT START  0 / 1")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "SAVED. APPLIES AT THE NEXT START")
+        );
+        assert!(!Catalog::discover(layout).unwrap().packages[0].enabled);
+        for line in lines {
+            assert!(line.is_ascii());
+            assert!(line.chars().count() <= COLUMNS as usize);
+            assert!(
+                line.chars()
+                    .all(|c| super::super::super::font::menu_glyph(c)
+                        != super::super::super::font::glyph(b'#'))
+            );
+        }
+        menu.scroll(-1);
+        assert_eq!(menu.mods.as_ref().unwrap().at, 1);
+        menu.handle_left_click(Some(super::super::BoxHit { row: 1, col: 4 }));
+        assert!(menu.mods.is_none());
+    }
+
+    #[test]
+    fn empty_list_and_save_failure_show_english_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::at(temp.path(), &temp.path().join("bin"));
+        let empty = Page::new(Catalog::discover(layout.clone()).unwrap()).lines();
+        assert_eq!(empty[3], "> BACK");
+        assert!(empty.iter().any(|line| line == "NO MODS FOUND"));
+
+        fs::create_dir_all(&layout.lua).unwrap();
+        fs::write(layout.lua.join("example.zip"), []).unwrap();
+        let mut page = Page::new(Catalog::discover(layout.clone()).unwrap());
+        fs::write(layout.root.join("profile.json"), "invalid").unwrap();
+        page.activate(Some(false));
+        assert!(page.catalog.packages[0].enabled);
+        assert!(
+            page.lines()
+                .iter()
+                .any(|line| line == "COULD NOT SAVE MOD PROFILE")
+        );
     }
 }

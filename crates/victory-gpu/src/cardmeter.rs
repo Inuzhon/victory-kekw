@@ -382,7 +382,7 @@ pub(crate) fn collect() {
                     us as f64 / n.max(1) as f64
                 );
                 if let Some(trace) = crate::run_trace::recorder() {
-                    trace.gpu_pipeline(m.frames as u64, name, n, us);
+                    trace.gpu_pipeline(m.frames, name, n, us);
                 }
             }
         }

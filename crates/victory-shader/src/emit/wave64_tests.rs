@@ -749,10 +749,8 @@ fn masked_program(keep_above: bool, before: &[u32], body: &[u32], lds: bool) -> 
     );
     words.extend_from_slice(body);
     let mut native = native(&words);
-    if lds {
-        if let StageIo::Cs(cs) = &mut native.io {
-            cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
-        }
+    if lds && let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
     }
     native
 }

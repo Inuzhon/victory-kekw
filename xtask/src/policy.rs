@@ -16,6 +16,11 @@ use anyhow::{Context, Result, bail};
 const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
+// The signed output of our own launch.hlsl. Only this exact Rust wrapper
+// may exceed the hexadecimal literal limit. See docs/asset-policy.md.
+const LAUNCH_SHADER_PATH: &str = "crates/victory-gpu/src/launch_code.rs";
+const LAUNCH_SHADER_HASH: &str = "890a3397b94f41491cfc8e6907495060ca45c68156bb376478d770da002377f7";
+
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "lua",
 ];
@@ -189,13 +194,17 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
         let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
+        if digits > MAX_ENCODED_RUN && !is_pinned_launch_shader(path, content) {
             problems.push(format!(
                 "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
             ));
         }
     }
     problems
+}
+
+fn is_pinned_launch_shader(path: &str, content: &[u8]) -> bool {
+    path == LAUNCH_SHADER_PATH && blake3::hash(content).to_hex().as_str() == LAUNCH_SHADER_HASH
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -259,6 +268,16 @@ mod tests {
         assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
         assert!(!check("other/bindings.ini", b"MoveUp = W\n").is_empty());
         assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
+    }
+
+    #[test]
+    fn generated_launch_shader_exception_requires_exact_path_and_content() {
+        let code = include_bytes!("../../crates/victory-gpu/src/launch_code.rs");
+        assert!(check(super::LAUNCH_SHADER_PATH, code).is_empty());
+        assert!(!check("other/launch_code.rs", code).is_empty());
+        let mut edited = code.to_vec();
+        edited.push(b'\n');
+        assert!(!check(super::LAUNCH_SHADER_PATH, &edited).is_empty());
     }
 
     #[test]

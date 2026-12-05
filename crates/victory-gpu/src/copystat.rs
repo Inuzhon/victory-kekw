@@ -1086,7 +1086,6 @@ fn census_for_line() -> Option<Census> {
 fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     crate::memprobe::start();
-    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
     let copies = crate::shadow::memory();
@@ -1455,7 +1454,6 @@ fn log_heap_elsewhere() {
         HEAP_MADE_AGAIN_NULL.load(Relaxed),
     );
     let [taken, not_made, below, below_unsized, above] = crate::shadow::window_trim();
-    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     tracing::info!(
         "memory, windows cut nearer: {taken} asks of draws took a longer window of their cell instead of \
          making the cell's own ({:.0} MB not made, since the start); of the windows alive, {:.0} MB lie \

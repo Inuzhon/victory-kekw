@@ -29,7 +29,7 @@ pub(super) fn primitive_masks(program: &Program) -> Result<[Value; 2], Why> {
     let s0 = Operand::Scalar { code: 0, dwords: 1 };
     let info = Operand::Scalar { code: 3, dwords: 1 };
     let exec = Operand::Scalar {
-        code: EXEC as u8,
+        code: EXEC,
         dwords: 2,
     };
     let prologue: [(&str, Option<Operand>, &[Operand]); 4] = [
