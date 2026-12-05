@@ -733,7 +733,17 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
             capture_mouse(hwnd, true);
         }
     }
-    super::gameinput::register_raw_mouse(hwnd);
+}
+
+/// Only a hooked, interactive title window may own the desktop cursor. The process also
+/// creates helper windows, and off-screen benchmark runs must never capture input.
+pub(super) fn foreground_title_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() || offscreen() { return false; }
+    // SAFETY: window queries only; a stale handle cannot match the foreground window.
+    unsafe {
+        wm::GetForegroundWindow() == hwnd && wm::IsIconic(hwnd) == 0
+            && wm::GetParent(hwnd).is_null() && !wm::GetPropW(hwnd, TITLE_PROC).is_null()
+    }
 }
 
 fn client_xy(lparam: LPARAM) -> (i32, i32) {
@@ -848,7 +858,7 @@ extern "system" fn window_proc(
                 // SAFETY: hides cursor during live gameplay capture; shows four-way drag
                 // cursor while panning the Map, and standard arrow otherwise.
                 unsafe {
-                    if super::gameinput::mouse_captured() {
+                    if super::gameinput::mouse_captured_by(hwnd) {
                         wm::SetCursor(std::ptr::null_mut());
                     } else if !f1_open && super::gameinput::is_map_dragging() {
                         wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_SIZEALL));
@@ -860,9 +870,10 @@ extern "system" fn window_proc(
             }
         }
         wm::WM_INPUT => {
-            if super::gameinput::mouse_captured() {
+            if super::gameinput::mouse_captured_by(hwnd) {
                 super::gameinput::on_raw_input(hwnd, lparam);
-                return 0;
+                // SAFETY: Win32 requires default processing to release foreground raw input.
+                return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
             }
         }
         wm::WM_KILLFOCUS => {
@@ -870,7 +881,7 @@ extern "system" fn window_proc(
             super::gameinput::mnk::forget_buttons();
             release_drag_capture(hwnd);
             capture_mouse(hwnd, false);
-            super::gameinput::on_window_unfocused(std::ptr::null_mut());
+            super::gameinput::on_window_unfocused(hwnd);
         }
         wm::WM_NCDESTROY => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);

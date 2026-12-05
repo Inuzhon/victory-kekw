@@ -1904,12 +1904,6 @@ const UI_PHASE_MIN_US: u64 = 12_000;
 const UI_PHASE_FALLBACK_US: u64 = 80_000;
 const HALF_F32_BITS: u32 = 0x3f00_0000;
 
-/// The native mouse path: only with MOUSE AND KEYBOARD on in F1 (`VICTORY_MNK=1`), as the
-/// rest of the keyboard and mouse input; `VICTORY_NATIVE_MOUSE=0` turns it off even then.
-static NATIVE_MOUSE_ON: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var_os("VICTORY_MNK").is_some_and(|v| v == "1")
-        && std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0")
-});
 static MENU_MOUSE_ON: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("VICTORY_MENU_MOUSE").is_none_or(|v| v != "0"));
 static MOUSE_INVERT_Y: LazyLock<bool> =
@@ -2017,12 +2011,13 @@ static PAD_DELIVERED_TS: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static WAS_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static USER_WANT_CAPTURE: AtomicBool = AtomicBool::new(true);
-static CAPTURED: AtomicBool = AtomicBool::new(false);
+// Zero while released, otherwise the HWND that receives WM_INPUT and owns the cursor clip.
+static CAPTURE_WINDOW: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static CAPTURE_TRANSITION: Mutex<()> = Mutex::new(());
 static SWALLOW_LMB: AtomicBool = AtomicBool::new(false);
 static SWALLOW_RMB: AtomicBool = AtomicBool::new(false);
 static SWALLOW_MMB: AtomicBool = AtomicBool::new(false);
-#[cfg(windows)]
-static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static MAP_DRAG_DX: AtomicI32 = AtomicI32::new(0);
@@ -2593,8 +2588,22 @@ fn map_drag_stick_fallback(dx: i32, dy: i32, sens: f32, invert: bool) -> (f32, f
     )
 }
 
+#[cfg(windows)]
+fn native_mouse_for(mode: Controls, mnk: bool, native_requested: bool) -> bool {
+    native_requested && !pads_only_for(mode, mnk)
+}
+
+#[cfg(windows)]
 pub fn native_mouse_enabled() -> bool {
-    *NATIVE_MOUSE_ON
+    static ON: LazyLock<bool> = LazyLock::new(|| native_mouse_for(
+        controls(), mnk_on(), std::env::var_os("VICTORY_NATIVE_MOUSE").is_none_or(|v| v != "0"),
+    ));
+    *ON
+}
+
+#[cfg(not(windows))]
+pub fn native_mouse_enabled() -> bool {
+    false
 }
 
 pub fn menu_mouse_enabled() -> bool {
@@ -2602,7 +2611,12 @@ pub fn menu_mouse_enabled() -> bool {
 }
 
 pub fn mouse_captured() -> bool {
-    CAPTURED.load(Ordering::Relaxed)
+    CAPTURE_WINDOW.load(Ordering::Acquire) != 0
+}
+
+#[cfg(windows)]
+pub fn mouse_captured_by(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    !hwnd.is_null() && CAPTURE_WINDOW.load(Ordering::Acquire) == hwnd as usize
 }
 
 pub fn mouse_sensitivity() -> f32 {
@@ -3059,12 +3073,8 @@ fn take_mouse_delta_at(block_addr: usize, now_us: u64) -> (i32, i32) {
 }
 
 #[cfg(windows)]
-pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
+fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_enabled() || hwnd.is_null() {
-        return;
-    }
-    GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01,
         usUsage: 0x02,
@@ -3078,9 +3088,8 @@ pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
             error = %std::io::Error::last_os_error(),
             "RegisterRawInputDevices(mouse) failed"
         );
-    } else {
-        tracing::info!("registered raw mouse input on title window");
     }
+    ok != 0
 }
 
 #[cfg(windows)]
@@ -3104,16 +3113,21 @@ fn notify_window_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
 
 #[cfg(windows)]
 pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let _transition = lock(&CAPTURE_TRANSITION);
+    if mouse_captured_by(hwnd) && super::lifecycle::foreground_title_window(hwnd) {
+        clip_to_client(hwnd);
+    }
+}
+
+#[cfg(windows)]
+fn clip_to_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
-    if !mouse_captured() || hwnd.is_null() {
-        return;
-    }
     let mut rect = RECT::default();
     // SAFETY: `hwnd` is a live title window handle.
     if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
-        return;
+        return false;
     }
     let mut tl = POINT {
         x: rect.left,
@@ -3126,8 +3140,11 @@ pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
     // SAFETY: valid window and POINT outputs.
     unsafe {
         if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
-            return;
+            return false;
         }
+    }
+    if br.x <= tl.x || br.y <= tl.y {
+        return false;
     }
     if br.x - tl.x > 4 && br.y - tl.y > 4 {
         tl.x += 1;
@@ -3142,7 +3159,7 @@ pub fn refresh_cursor_clip(hwnd: windows_sys::Win32::Foundation::HWND) {
         bottom: br.y,
     };
     // SAFETY: valid screen rectangle.
-    unsafe { ClipCursor(&clip) };
+    unsafe { ClipCursor(&clip) != 0 }
 }
 
 #[cfg(windows)]
@@ -3293,21 +3310,26 @@ pub fn apply_effective_capture(
 ) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
-    let capture = capture && native_mouse_enabled();
-    let prev = CAPTURED.swap(capture, Ordering::SeqCst);
-    if prev == capture {
+    // Both the window thread and the pad poll handle focus transitions. The clip and its
+    // owner must change together, especially when Alt+Tab releases the mouse mid-poll.
+    let _transition = lock(&CAPTURE_TRANSITION);
+    let capture = capture && native_mouse_enabled()
+        && super::lifecycle::foreground_title_window(hwnd);
+    let previous = CAPTURE_WINDOW.load(Ordering::Acquire);
+    let next = if capture { hwnd as usize } else { 0 };
+    if previous == next {
         return;
     }
+    // Win32 keeps one raw mouse target per process. Register the actual foreground title
+    // on acquisition so creating a helper window cannot redirect gameplay movement.
+    let acquired = capture && register_raw_mouse(hwnd) && clip_to_client(hwnd);
+    if !acquired && previous == 0 { return; }
+    CAPTURE_WINDOW.store(if acquired { next } else { 0 }, Ordering::Release);
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    *lock(&BLEND_LATCH) = (0, 0, 0, 0);
     clear_map_inputs();
-    let target_hwnd = if !hwnd.is_null() {
-        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-        hwnd
-    } else {
-        GAME_HWND.load(Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND
-    };
-    if capture {
+    if acquired {
         // A button already held when leaving the map or menu must be released first.
         let lmb_down = mnk::key_held(VK_LBUTTON as u8);
         let rmb_down = mnk::key_held(VK_RBUTTON as u8);
@@ -3318,8 +3340,7 @@ pub fn apply_effective_capture(
         SWALLOW_RMB.store(sw_rmb, Ordering::Relaxed);
         SWALLOW_MMB.store(sw_mmb, Ordering::Relaxed);
         lock(&UI_STATE).reset();
-        refresh_cursor_clip(target_hwnd);
-        notify_window_cursor(target_hwnd);
+        notify_window_cursor(hwnd);
         tracing::info!("native mouse capture ACTIVE");
     } else {
         SWALLOW_LMB.store(false, Ordering::Relaxed);
@@ -3329,7 +3350,7 @@ pub fn apply_effective_capture(
         lock(&UI_STATE).reset();
         // SAFETY: releases desktop cursor clip immediately.
         unsafe { ClipCursor(std::ptr::null()) };
-        notify_window_cursor(target_hwnd);
+        notify_window_cursor(previous as windows_sys::Win32::Foundation::HWND);
         tracing::info!("native mouse capture RELEASED");
     }
 }
@@ -3341,11 +3362,8 @@ pub fn on_client_lbutton_down(
     y: i32,
     client_size: Option<(i32, i32)>,
 ) -> bool {
-    if !native_mouse_enabled() {
+    if !native_mouse_enabled() || !super::lifecycle::foreground_title_window(hwnd) {
         return false;
-    }
-    if !hwnd.is_null() {
-        GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
     }
     USER_WANT_CAPTURE.store(true, Ordering::SeqCst);
     if crate::mousehook::is_menu_or_paused() {
@@ -3364,7 +3382,7 @@ pub fn on_client_lbutton_down(
     }
     if !mouse_captured() {
         apply_effective_capture(hwnd, true, true);
-        return true;
+        return mouse_captured_by(hwnd);
     }
     false
 }
@@ -3382,14 +3400,9 @@ pub fn toggle_user_mouse_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
 }
 
 #[cfg(windows)]
-pub fn on_window_unfocused(destroyed_hwnd: windows_sys::Win32::Foundation::HWND) {
-    if !destroyed_hwnd.is_null() {
-        let _ = GAME_HWND.compare_exchange(
-            destroyed_hwnd as usize,
-            0,
-            Ordering::SeqCst,
-            Ordering::Relaxed,
-        );
+pub fn on_window_unfocused(hwnd: windows_sys::Win32::Foundation::HWND) {
+    if !hwnd.is_null() && mouse_captured() && !mouse_captured_by(hwnd) {
+        return;
     }
     MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     clear_map_inputs();
@@ -3434,7 +3447,7 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
         RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, SetCursorPos};
-    if !mouse_captured() {
+    if !mouse_captured_by(hwnd) {
         return;
     }
     let mut buf = [0u64; 8];
@@ -3738,9 +3751,6 @@ mod host {
                 crate::mousehook::sync_vehicle_auto_center_from_env();
             }
             let focused = focused_window();
-            if let Some(hwnd) = focused {
-                super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-            }
             let map_active = crate::mousehook::is_map_active();
             let in_menu = crate::mousehook::is_menu_or_paused();
             let want = super::should_capture_mouse(
@@ -4765,6 +4775,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn native_mouse_respects_the_selected_device_and_legacy_override() {
+        assert!(native_mouse_for(Controls::Keyboard, false, true));
+        assert!(native_mouse_for(Controls::Auto, true, true));
+        assert!(!native_mouse_for(Controls::Auto, false, true));
+        for mnk in [false, true] {
+            assert!(!native_mouse_for(Controls::Gamepad, mnk, true));
+            assert!(!native_mouse_for(Controls::DualSense, mnk, true));
+            assert!(!native_mouse_for(Controls::Keyboard, mnk, false));
+            assert!(!native_mouse_for(Controls::Auto, mnk, false));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn prompt_art_matches_the_active_input_path() {
         use super::{Controls, stock_key_prompts_for};
         // F1 AUTO: the launcher adds the profile when the user turns MNK on.
@@ -5134,12 +5158,12 @@ mod tests {
 
     #[test]
     fn mouse_delta_shares_across_blending_cameras_in_same_tick() {
-        CAPTURED.store(false, Ordering::SeqCst);
+        CAPTURE_WINDOW.store(0, Ordering::SeqCst);
         RAW_DX.store(12, Ordering::SeqCst);
         RAW_DY.store(-7, Ordering::SeqCst);
         assert_eq!(take_mouse_delta_at(0x1000, 10_000), (0, 0));
 
-        CAPTURED.store(true, Ordering::SeqCst);
+        CAPTURE_WINDOW.store(1, Ordering::SeqCst);
         RAW_DX.store(24, Ordering::SeqCst);
         RAW_DY.store(-9, Ordering::SeqCst);
         assert_eq!(take_mouse_delta_at(0x1000, 20_000), (24, -9));
@@ -5147,7 +5171,7 @@ mod tests {
         assert_eq!(take_mouse_delta_at(0x2000, 20_500), (24, -9));
         // Next frame for camera 1 consumes fresh delta (now 0).
         assert_eq!(take_mouse_delta_at(0x1000, 36_000), (0, 0));
-        CAPTURED.store(false, Ordering::SeqCst);
+        CAPTURE_WINDOW.store(0, Ordering::SeqCst);
     }
 
     #[test]

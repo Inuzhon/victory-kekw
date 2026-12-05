@@ -254,6 +254,9 @@ fn parse(file: &str) -> Result<Bindings, String> {
 }
 
 fn load() -> Option<Bindings> {
+    if matches!(super::controls(), super::Controls::Gamepad | super::Controls::DualSense) {
+        return None;
+    }
     let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
     match std::fs::read_to_string(file)
         .map_err(|e| e.to_string())

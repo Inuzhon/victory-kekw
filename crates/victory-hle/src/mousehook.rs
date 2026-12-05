@@ -298,6 +298,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
         }
+        static FIRST_MOTION: std::sync::Once = std::sync::Once::new();
+        FIRST_MOTION.call_once(|| tracing::info!(dx, dy, "first native mouse movement applied to the camera"));
     });
 }
 
@@ -1768,7 +1770,7 @@ pub fn vehicle_seat() -> VehicleSeat {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     if !gameinput::native_mouse_enabled() {
-        tracing::info!("native mouse aiming disabled (VICTORY_NATIVE_MOUSE=0)");
+        tracing::info!("native mouse aiming disabled by the input mode or VICTORY_NATIVE_MOUSE=0");
         return;
     }
     let stub = match callhook::after_stub(look_returned) {

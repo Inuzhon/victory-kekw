@@ -365,9 +365,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "KEYBOARD: THE GAME ALWAYS SEES THE KEYBOARD AND MOUSE.",
         ],
         "VICTORY_MOUSE_CAPTURE" => [
-            "ON: THE MOUSE STAYS IN THE GAME WINDOW AND ITS POINTER",
-            "IS HIDDEN WHILE YOU PLAY. OFF: THE POINTER STAYS FREE.",
-            "",
+            "CAPTURES THE POINTER FOR LEGACY MOUSE INPUT.",
+            "NATIVE MOUSE LOOK CAPTURES DURING GAMEPLAY.",
+            "F9 RELEASES OR RECAPTURES IT.",
         ],
         "VICTORY_MNK" => [
             "ON: PLAY WITH A KEYBOARD AND MOUSE (THE KEYS ARE IN KEY",
