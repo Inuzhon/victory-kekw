@@ -34,6 +34,7 @@ mod protocol;
 mod reliability;
 mod session;
 mod snapshot;
+mod vehicle;
 
 pub use build::{BuildId, BuildIdError};
 pub use motion::{MotionBuffer, MotionConfig, Pose, PushOutcome};
@@ -46,6 +47,7 @@ pub use session::{
     start_client, start_host,
 };
 pub use snapshot::{FLAG_IN_VEHICLE, FLAG_JUMPING, FLAG_RUNNING, MovementSnapshot, SnapshotStore, SnapshotUpdate};
+pub use vehicle::{Seat, SeatDenied, VehicleAuthority, VehicleGrant, VehicleId, VehiclePose};
 
 /// Largest number of players a private session admits, the host included.
 pub const MAX_PLAYERS: usize = 8;
