@@ -193,6 +193,7 @@ struct Inner {
     settled: Mutex<()>,
     wake: Condvar,
     counters: Counters,
+    start: Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -212,6 +213,7 @@ impl Inner {
             settled: Mutex::new(()),
             wake: Condvar::new(),
             counters: Counters::default(),
+            start: Instant::now(),
         })
     }
 
@@ -260,6 +262,13 @@ impl Inner {
         let guard = lock(&self.settled);
         let _ = self.wake.wait_timeout(guard, timeout);
     }
+
+    /// Milliseconds on the transport's monotonic clock. This is the same
+    /// clock `MovementSnapshot::received_ms` uses, so a `MotionBuffer` can be
+    /// asked for a pose at `now_ms()`.
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
 }
 
 /// A live session, host or client. Dropping it closes the socket and joins
@@ -307,6 +316,11 @@ impl SessionHandle {
     /// sends; only the newest offer is kept.
     pub fn publish(&self, snapshot: MovementSnapshot) -> Result<(), SnapshotError> {
         self.inner.publish(snapshot)
+    }
+
+    /// The transport's monotonic milliseconds, matching `received_ms`.
+    pub fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
     }
 
     pub fn stats(&self) -> NetStats {
@@ -504,7 +518,6 @@ impl Bucket {
 
 impl HostState {
     fn run(mut self, inner: Arc<Inner>) {
-        let start = Instant::now();
         let mut buffer = [0u8; 2048];
         while !inner.stop.load(Ordering::Acquire) {
             let now = Instant::now();
@@ -523,7 +536,7 @@ impl HostState {
                             continue;
                         }
                         match Frame::decode(&buffer[..length]) {
-                            Ok(frame) => self.receive(&inner, frame, addr, now, start),
+                            Ok(frame) => self.receive(&inner, frame, addr, now),
                             Err(error) => {
                                 inner.counters.malformed.fetch_add(1, Ordering::Relaxed);
                                 self.warn_throttled(
@@ -542,7 +555,7 @@ impl HostState {
                 }
             }
             if let Some(snapshot) = inner.take_outbound() {
-                self.send_local(&inner, snapshot, now, start);
+                self.send_local(&inner, snapshot);
             }
             self.service(&inner, now);
             inner.wait(Duration::from_millis(2));
@@ -581,7 +594,6 @@ impl HostState {
         frame: Frame,
         addr: SocketAddr,
         now: Instant,
-        start: Instant,
     ) {
         if matches!(frame.message, Message::Hello { .. }) {
             self.hello(inner, frame, addr, now);
@@ -621,7 +633,7 @@ impl HostState {
                     player: player_id,
                     seq: frame.seq,
                     time_ms,
-                    received_ms: now.duration_since(start).as_millis() as u64,
+                    received_ms: inner.now_ms(),
                     flags,
                     position,
                     velocity,
@@ -648,7 +660,7 @@ impl HostState {
                     seq: 0,
                     message: Message::Pong {
                         nonce,
-                        host_ms: now.duration_since(start).as_millis() as u32,
+                        host_ms: inner.now_ms() as u32,
                         client_ms: time_ms,
                     },
                 };
@@ -959,8 +971,6 @@ impl HostState {
         &mut self,
         inner: &Arc<Inner>,
         snapshot: MovementSnapshot,
-        now: Instant,
-        start: Instant,
     ) {
         let Some(player) = self.local_player else {
             return;
@@ -982,7 +992,7 @@ impl HostState {
         lock(&inner.store).insert(MovementSnapshot {
             player,
             seq,
-            received_ms: now.duration_since(start).as_millis() as u64,
+            received_ms: inner.now_ms(),
             ..snapshot
         });
         for peer in self.players.values() {
@@ -1171,7 +1181,6 @@ pub fn start_client(config: ClientConfig) -> io::Result<SessionHandle> {
         snapshot_seq: 0,
         rng: Rng::new(u64::from(local.port()) ^ 0xA5A5_5A5A),
         ever_connected: false,
-        start: Instant::now(),
     };
     let worker = Arc::clone(&inner);
     let thread = thread::Builder::new()
@@ -1218,7 +1227,6 @@ struct ClientState {
     snapshot_seq: u32,
     rng: Rng,
     ever_connected: bool,
-    start: Instant,
 }
 
 impl ClientState {
@@ -1324,7 +1332,7 @@ impl ClientState {
                         seq: 0,
                         message: Message::Ping {
                             nonce,
-                            time_ms: now.duration_since(self.start).as_millis() as u32,
+                            time_ms: inner.now_ms() as u32,
                         },
                     };
                     self.send(inner, &ping);
@@ -1525,7 +1533,7 @@ impl ClientState {
                     player: frame.sender,
                     seq: frame.seq,
                     time_ms: *time_ms,
-                    received_ms: now.duration_since(self.start).as_millis() as u64,
+                    received_ms: inner.now_ms(),
                     flags: *flags,
                     position: *position,
                     velocity: *velocity,
@@ -1550,7 +1558,7 @@ impl ClientState {
                     message: Message::Pong {
                         nonce: *nonce,
                         host_ms: *time_ms,
-                        client_ms: now.duration_since(self.start).as_millis() as u32,
+                        client_ms: inner.now_ms() as u32,
                     },
                 };
                 self.send(inner, &pong);
