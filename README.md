@@ -242,7 +242,7 @@ with "Desktop development with C++", then in PowerShell:
 git clone https://github.com/trustno1-coder/VIctory-NVIDIA
 cd VIctory-NVIDIA
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe '<game executable path>'
 ```
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
@@ -263,11 +263,11 @@ title reads). Steam starts `victory.exe` itself:
    of **your own** `game_scarlett_master.exe` there:
 
    ```
-   play "D:\Games\MyDump\game_scarlett_master.exe"
+   play "<game executable path>"
    ```
 
    Switches go after it as `--set NAME=VALUE`, e.g.
-   `play "D:\Games\MyDump\game_scarlett_master.exe" --set VICTORY_AMBIENT=0.8`.
+   `play "<game executable path>" --set VICTORY_AMBIENT=0.8`.
    A `victory.exe` beside `game_scarlett_master.exe` needs no launch options.
 
 3. Controllers: Steam, **Settings → Controller** — turn on **Steam Input for
@@ -512,7 +512,7 @@ cd VIctory-NVIDIA
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 .\Get-D3D12.cmd                              # once, Windows 10 only: Microsoft's newer Direct3D 12 runtime, about 22 MB
-scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+scripts\play-nvidia.ps1 -Exe '<game executable path>'
 ```
 
 The first start builds the layer (a few minutes). `Get-NVIDIA-DLSS.cmd` gets

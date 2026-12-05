@@ -23,6 +23,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
+    ".env.example",
     ".victory-root",
     "pre-commit",
     "LICENSE",

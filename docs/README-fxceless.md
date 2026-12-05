@@ -287,7 +287,7 @@ from [Microsoft's DirectX Shader Compiler releases](https://github.com/microsoft
 or a current Windows SDK. Set its path for the test session:
 
 ```powershell
-$env:VICTORY_DXIL = 'C:\tools\dxc\bin\x64\dxil.dll'
+$env:VICTORY_DXIL = '<path-to-dxil.dll>'
 cargo test -p victory-shader --lib --locked -- --test-threads=1
 ```
 

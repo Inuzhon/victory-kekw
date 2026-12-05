@@ -1,6 +1,10 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not defined VICTORY_CACHE_DIR if not defined VICTORY_HOME set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\victory\cache\play"
+call "%~dp0Load-LocalEnv.cmd"
+if not defined VICTORY_CACHE_DIR if not defined VICTORY_HOME (
+  echo Set VICTORY_CACHE_DIR in .env or the environment. 1>&2
+  exit /b 3
+)
 if not defined VICTORY_PARTICLE_KNEE set "VICTORY_PARTICLE_KNEE=0.012"
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=%~dp0..\Game"
 if not defined VICTORY_STREAMLINE_DIR set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"

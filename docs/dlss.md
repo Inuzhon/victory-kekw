@@ -17,9 +17,9 @@ own upscaling and our plain present run as before.
 ## Setup
 
 1. Download NVIDIA's Streamline SDK release (NVIDIA RTX SDK license) from
-   <https://github.com/NVIDIA-RTX/Streamline/releases> and unpack it outside the
-   repository. Tested: `streamline-sdk-v2.14.16.zip`, unpacked to
-   `C:\dev\sdk\streamline-sdk-v2.14.16`. Its `bin\x64` folder holds what is
+   <https://github.com/NVIDIA-RTX/Streamline/releases> and unpack it into an ignored
+   local SDK directory. Tested: `streamline-sdk-v2.14.16.zip`, unpacked to
+   `<local SDK directory>`. Its `bin\x64` folder holds what is
    loaded:
    - `sl.interposer.dll` (loaded by us; its Authenticode signature is checked),
    - `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`,
@@ -29,7 +29,7 @@ own upscaling and our plain present run as before.
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
 2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
-   `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
+   `nvidia-sdk\Streamline\bin\x64`.
 3. Check the PC without the title (a few seconds):
    - `victory upscaler-check`: Streamline loads, and what this GPU supports.
    - `victory upscaler-check --device`: the host device is made and handed over

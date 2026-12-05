@@ -68,7 +68,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
    ```toml
    [paths]
-   game_dir = 'D:\Games\MyDump'
+   game_dir = '<game directory>'
    ```
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
@@ -77,7 +77,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
    at its `bin\x64` folder:
 
    ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
+   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', '<Streamline SDK bin\x64 folder>', 'User')
    ```
 
    Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
@@ -93,7 +93,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 ## Run
 
 ```powershell
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\play-nvidia.ps1 -Exe '<game executable path>'
 ```
 
 | Option | What |
