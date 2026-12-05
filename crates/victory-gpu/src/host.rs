@@ -17160,8 +17160,7 @@ impl Host {
             let read_now = false;
             #[cfg(test)]
             let read_now = read_now || present_seen::wanted();
-            // A screenshot the title asked for (`crate::screenshot`) is read
-            // back at once too.
+            // A requested screenshot is read back at once too.
             let shot = crate::screenshot::take();
             let read_now = read_now || shot.is_some();
             let slot = if late_free_present() && !read_now {
@@ -17315,7 +17314,7 @@ impl Host {
                 .flatten();
             // What is shown: the composed back buffer, or the texture just
             // copied into it whole.
-            let shot = shot.and_then(|path| {
+            let shot = shot.and_then(|request| {
                 let read = if composed {
                     list.ResourceBarrier(&[transition(
                         &back,
@@ -17332,10 +17331,13 @@ impl Host {
                 } else {
                     crate::screenshot::read_back(&self.device, list, texture, 0)
                 };
-                if read.is_none() {
-                    tracing::warn!("screenshot not taken: no read-back buffer");
+                match read {
+                    Some((buffer, footprint)) => Some((request, buffer, footprint)),
+                    None => {
+                        request.fail("The renderer could not allocate a screenshot read-back buffer.");
+                        None
+                    }
                 }
-                read.map(|(buffer, footprint)| (path, buffer, footprint))
             });
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() || composed {
@@ -17414,8 +17416,8 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             // The list was run and waited for (`read_now`): the rows are there.
-            if let Some((path, buffer, footprint)) = shot {
-                crate::screenshot::save(path, &buffer, &footprint);
+            if let Some((request, buffer, footprint)) = shot {
+                crate::screenshot::save(request, &buffer, &footprint, frame);
             }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {

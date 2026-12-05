@@ -2,6 +2,7 @@
 //! `victory_hle`): the next frame the host presents is copied into a
 //! read-back buffer on its present list, which then runs at once, and its
 //! rows are saved as a PNG at the path asked for, on a thread of their own.
+//! The tools bridge uses the same read-back and waits for a completed PNG.
 //!
 //! Also what the diagnostics captures (`capture`) read frames back and
 //! write PNG files with.
@@ -10,24 +11,113 @@
 //! (a flip-model back buffer holds nothing once presented); the title's
 //! next frame is what it drew for the photo, give or take its interface.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+struct Pending {
+    title: Vec<PathBuf>,
+    capture: Option<Capture>,
+}
+
+static PENDING: Mutex<Pending> = Mutex::new(Pending { title: Vec::new(), capture: None });
+
+#[derive(Debug)]
+pub struct SavedScreenshot {
+    pub path: PathBuf,
+    pub frame: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct Capture {
+    directory: PathBuf,
+    deadline: Instant,
+    reply: mpsc::Sender<io::Result<SavedScreenshot>>,
+}
+
+impl Capture {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn write(self, png: &[u8], frame: u64, width: u32, height: u32) {
+        let result = (|| {
+            if self.expired() {
+                return Err(capture_timeout());
+            }
+            let mut file = tempfile::Builder::new().prefix(&format!("frame-{frame}-"))
+                .suffix(".tmp").tempfile_in(&self.directory)?;
+            file.write_all(png)?;
+            if self.expired() {
+                return Err(capture_timeout());
+            }
+            let path = file.path().with_extension("png");
+            file.persist_noclobber(&path).map_err(|error| error.error)?;
+            Ok(SavedScreenshot { path, frame, width, height })
+        })();
+        if let Err(mpsc::SendError(Ok(saved))) = self.reply.send(result) {
+            let _ = std::fs::remove_file(saved.path);
+        }
+    }
+}
+
+enum Destination {
+    Title(PathBuf),
+    Capture(Capture),
+}
+
+pub(crate) struct Request(Destination);
+
+impl Request {
+    pub(crate) fn fail(self, reason: &str) {
+        tracing::warn!(reason, "screenshot not saved");
+        if let Destination::Capture(capture) = self.0 {
+            let _ = capture.reply.send(Err(io::Error::other(reason.to_owned())));
+        }
+    }
+}
 
 /// Asks for the next presented frame to be saved as a PNG at `path`.
 pub fn request(path: PathBuf) {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).title.push(path);
 }
 
-/// Where the frame being presented now is to be saved, if a screenshot is
-/// asked for (one per frame).
-pub(crate) fn take() -> Option<PathBuf> {
+/// Waits outside the rendering thread for one frame and its finished PNG.
+/// Once the deadline passes, a queued request cannot capture a later frame.
+pub fn capture_next(directory: PathBuf, timeout: Duration) -> io::Result<SavedScreenshot> {
+    let deadline = Instant::now() + timeout;
+    let (reply, result) = mpsc::channel();
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.capture.as_ref().is_some_and(|capture| !capture.expired()) {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "A frame capture is already waiting."));
+        }
+        pending.capture = Some(Capture { directory, deadline, reply });
+    }
+    result.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => capture_timeout(),
+        mpsc::RecvTimeoutError::Disconnected if Instant::now() >= deadline => capture_timeout(),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other("The renderer did not complete the screenshot."),
+    })?
+}
+
+fn capture_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "No screenshot was ready before the capture deadline.")
+}
+
+/// Takes at most one screenshot for this frame, in title-request order.
+pub(crate) fn take() -> Option<Request> {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    (!pending.is_empty()).then(|| pending.remove(0))
+    if !pending.title.is_empty() {
+        return Some(Request(Destination::Title(pending.title.remove(0))));
+    }
+    pending.capture.take().filter(|capture| !capture.expired())
+        .map(|capture| Request(Destination::Capture(capture)))
 }
 
 /// Records a copy of subresource `sub` of `texture` (in the copy-source
@@ -105,22 +195,20 @@ pub(crate) fn read_back(
     }
 }
 
-/// Saves the frame read back into `buffer` (its copy has run) as an RGB PNG
-/// at `path`: the rows are copied out here, encoded and written on a thread
+/// Saves the frame read back into `buffer` (its copy has run) as an RGB PNG:
+/// the rows are copied out here, encoded and written on a thread
 /// of their own. 8-bit RGBA and BGRA, and 10-bit RGB, frames; others are
 /// logged and not saved.
 pub(crate) fn save(
-    path: PathBuf,
+    request: Request,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    frame: u64,
 ) {
     let f = footprint.Footprint;
     let (width, height, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
     let Some(kind) = Kind::of(f.Format) else {
-        tracing::warn!(
-            format = f.Format.0,
-            "screenshot not saved: the frame is not 8- or 10-bit colour"
-        );
+        request.fail(&format!("Unsupported screenshot colour format {}.", f.Format.0));
         return;
     };
     let mut data = std::ptr::null_mut();
@@ -128,7 +216,7 @@ pub(crate) fn save(
     // mapping spans the footprint's rows.
     let rows = unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            tracing::warn!("screenshot not saved: the read-back buffer did not map");
+            request.fail("The screenshot read-back buffer could not be mapped.");
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * height).to_vec();
@@ -136,18 +224,24 @@ pub(crate) fn save(
         rows
     };
     std::thread::spawn(move || {
+        if matches!(&request.0, Destination::Capture(capture) if capture.expired()) {
+            return;
+        }
         let png = encode_png(
             width as u32,
             height as u32,
             &filtered_rgb(kind, width, height, pitch, &rows),
         );
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, png));
-        match written {
-            Ok(()) => tracing::info!(path = %path.display(), width, height, "screenshot saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot not saved"),
+        match request.0 {
+            Destination::Title(path) => {
+                let written = path.parent().map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, png));
+                match written {
+                    Ok(()) => tracing::info!(path = %path.display(), width, height, "screenshot saved"),
+                    Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot not saved"),
+                }
+            }
+            Destination::Capture(capture) => capture.write(&png, frame, width as u32, height as u32),
         }
     });
 }
@@ -235,13 +329,15 @@ mod tests {
     /// Requests are served one per frame, in order.
     #[test]
     fn requests_are_taken_in_order_one_at_a_time() {
-        // (Other tests do not ask for screenshots.)
-        assert_eq!(take(), None);
+        assert!(take().is_none());
+        let timeout = capture_next(PathBuf::from("unused"), Duration::ZERO).unwrap_err();
+        assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+        assert!(take().is_none());
         request(PathBuf::from("a.png"));
         request(PathBuf::from("b.png"));
-        assert_eq!(take(), Some(PathBuf::from("a.png")));
-        assert_eq!(take(), Some(PathBuf::from("b.png")));
-        assert_eq!(take(), None);
+        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path == PathBuf::from("a.png")));
+        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path == PathBuf::from("b.png")));
+        assert!(take().is_none());
     }
 
     /// Each layout comes out as RGB, rows past the width and pitch padding

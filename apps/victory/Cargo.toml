@@ -28,6 +28,8 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 # The main monitor's size, for the output size's default (`native_1440p::size`).
 windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+victory-gpu.workspace = true
+victory-mcp.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

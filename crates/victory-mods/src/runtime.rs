@@ -3,7 +3,9 @@ use anyhow::{Context, Result, bail, ensure};
 use libloading::Library;
 use palmhook_host::{CompanionSource, HostInfo, Mode};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use victory_mcp::GameTick;
 
 const HOST: HostInfo = HostInfo {
     name: "VIctory-NVIDIA",
@@ -68,6 +70,17 @@ impl Session {
     /// The caller holds the mapped, fully bound title image through the life
     /// of the session. No title code may have run before this call.
     pub unsafe fn start(base: usize, size: usize, build: &str) -> Result<Option<Self>> {
+        // SAFETY: forwarded contract.
+        unsafe { Self::start_with_mcp(base, size, build, None) }
+    }
+
+    /// Activate the configured packages and the optional built-in MCP companion.
+    ///
+    /// # Safety
+    /// As [Self::start].
+    pub unsafe fn start_with_mcp(
+        base: usize, size: usize, build: &str, mcp: Option<Arc<GameTick>>,
+    ) -> Result<Option<Self>> {
         let setting = HOST
             .var_os("SCRIPT_HOOK")
             .map(|(_, v)| v.to_string_lossy().to_string());
@@ -79,7 +92,7 @@ impl Session {
         };
         let catalog = Catalog::discover(Layout::current()?)?;
         let enabled = || catalog.packages.iter().filter(|pkg| pkg.enabled);
-        if mode == Mode::Tick && enabled().next().is_none() {
+        if mode == Mode::Tick && mcp.is_none() && enabled().next().is_none() {
             ensure!(
                 setting.is_none(),
                 "tick requested with no enabled companions or Lua packages"
@@ -97,7 +110,7 @@ impl Session {
                         lua_library = Some(library);
                         sources.push(CompanionSource::Dll(catalog.layout.runtime.clone()));
                     }
-                    Err(error) if enabled().any(|pkg| pkg.kind == Kind::Native) => {
+                    Err(error) if mcp.is_some() || enabled().any(|pkg| pkg.kind == Kind::Native) => {
                         eprintln!("VIctory Lua: {error:#}")
                     }
                     Err(error) => return Err(error),
@@ -109,6 +122,11 @@ impl Session {
                     .map(|p| CompanionSource::Dll(p.path.clone())),
             );
         }
+        let player_mods = !sources.is_empty();
+        let mcp = mcp.filter(|_| mode == Mode::Tick);
+        if let Some(tick) = &mcp {
+            sources.push(crate::mcp::source(Arc::clone(tick))?);
+        }
         let receipt = HOST
             .var_os("SCRIPT_HOOK_LOG")
             .map(|(_, path)| PathBuf::from(path));
@@ -116,7 +134,11 @@ impl Session {
         unsafe {
             palmhook_host::install(&HOST, base, size, sites, mode, sources, receipt)?;
         }
-        ACTIVE.store(mode == Mode::Tick, Ordering::Release);
+        if mcp.is_some() {
+            crate::mcp::installed();
+        }
+        // The MCP companion does not participate in keyboard or pad capture.
+        ACTIVE.store(player_mods, Ordering::Release);
         Ok(Some(Self { _lua: lua_library }))
     }
 }

@@ -178,6 +178,8 @@ const KEPT: &[&str] = &[
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
     "VICTORY_TRACE",
+    "VICTORY_MCP",
+    "VICTORY_MCP_INSTANCE",
     "VICTORY_ALLOW_MODDED",
     "VICTORY_MODS_DIR",
     "VICTORY_MODS_EXTRA_LUA_DIR",
@@ -1913,6 +1915,8 @@ mod tests {
         }
         assert!(stale_switch("VICTORY_PRELOAD"));
         assert!(!stale_switch("VICTORY_TRACE"));
+        assert!(!stale_switch("VICTORY_MCP"));
+        assert!(!stale_switch("victory_mcp_instance"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 

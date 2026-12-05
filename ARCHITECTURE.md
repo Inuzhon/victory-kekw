@@ -12,6 +12,7 @@ VIctory запускает исходный x86-64 код игры в проце
 | Консольной функцией, геймпадом, мышью, звуком, файлами или сохранениями | [victory-hle](crates/victory-hle/README.md) | [Реестр API и реализации](crates/victory-hle/ARCHITECTURE.md) |
 | Командой рисования, памятью GPU, конвейером D3D12, меню F1 или выводом кадра | [victory-gpu](crates/victory-gpu/README.md) | [От устройства до экрана](crates/victory-gpu/ARCHITECTURE.md) |
 | Просадкой в конкретном кадре, пиками памяти, частотой шейдеров или отчётом по сеансу | [victory-trace](crates/victory-trace/README.md) | [Счётчики, очередь и формат событий](crates/victory-trace/ARCHITECTURE.md) |
+| Состоянием живого сеанса, телепортом или снимком кадра через MCP | [victory-mcp](docs/victory-mcp.md) | [Игровой мост](crates/victory-mcp/src/bridge.rs) · [Адаптер Palmhook](crates/victory-mods/src/mcp.rs) |
 | Инструкцией GFX10, маской EXEC, привязкой ресурсов шейдера или выдачей DXIL | [victory-shader](crates/victory-shader/README.md) | [Стадии перевода](crates/victory-shader/ARCHITECTURE.md) |
 | Раскладкой текстуры в памяти, блоками BCPack, звуком XMA2 или фигурами Scaleform | [victory-formats](crates/victory-formats/README.md) | [Форматы и их потребители](crates/victory-formats/ARCHITECTURE.md) |
 | Ключом дискового кэша, повторным преобразованием или одновременной записью результата | [victory-pipeline](crates/victory-pipeline/README.md) | [От входных байтов до файла в кэше](crates/victory-pipeline/ARCHITECTURE.md) |

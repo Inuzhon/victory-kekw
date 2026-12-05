@@ -15,8 +15,10 @@ tempfile.workspace = true
 victory-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+palmhook.workspace = true
 palmhook-host.workspace = true
 libloading = "0.8.9"
+victory-mcp.workspace = true
 
 [lints]
 workspace = true

@@ -376,6 +376,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
 
 [[package]]
+name = "palmhook"
+version = "0.1.1"
+source = "git+https://github.com/ifBars/palmhook?rev=36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37#36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37"
+
+[[package]]
 name = "palmhook-host"
 version = "0.3.0"
 source = "git+https://github.com/ifBars/palmhook?rev=36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37#36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37"
@@ -733,8 +738,10 @@ dependencies = [
  "victory-core",
  "victory-formats",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
+ "victory-mcp",
  "victory-mods",
  "victory-pe",
  "victory-shader",
@@ -829,16 +836,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-mcp"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "victory-mods"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading",
+ "palmhook",
  "palmhook-host",
  "serde",
  "serde_json",
  "tempfile",
  "victory-core",
+ "victory-mcp",
 ]
 
 [[package]]
