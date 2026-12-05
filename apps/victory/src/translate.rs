@@ -169,6 +169,9 @@ struct Checks<'a> {
     keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
+    emit_out: Option<&'a Path>,
+    emit_dump: Option<&'a Path>,
+    fail_dump: Option<&'a Path>,
 }
 
 /// `translate --warm <file>`: the containers whose hash the file names are
@@ -269,6 +272,19 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     Ok(())
 }
 
+/// A dump requires an explicit directory. An empty environment value would
+/// otherwise make `Path::join` write into the working directory.
+fn dump_dir(variable: &str) -> Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let dir = PathBuf::from(value);
+    victory_core::ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating {variable} directory {}", dir.display()))?;
+    Ok(Some(dir))
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -277,10 +293,9 @@ pub fn run(
     resource_audit: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
-        victory_core::ensure_outside_repo(Path::new(&dir))?;
-    }
+    let emit_out = dump_dir("VICTORY_EMIT_OUT")?;
+    let emit_dump = dump_dir("VICTORY_EMIT_DUMP")?;
+    let fail_dump = dump_dir("VICTORY_FAIL_DUMP")?;
     let paths = crate::default_paths(paths)?;
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
@@ -345,6 +360,9 @@ pub fn run(
                             host: pipelines
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
+                            emit_out: emit_out.as_deref(),
+                            emit_dump: emit_dump.as_deref(),
+                            fail_dump: fail_dump.as_deref(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -741,16 +759,15 @@ fn translate(
     };
     // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
     // has them (`.cdxil`), to work on a translator gap offline
-    let dump = std::env::var_os("VICTORY_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
+    let dump = checks.fail_dump;
+    let before: Option<BTreeMap<String, usize>> = dump.map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     translate_programs(&container, &bytes, &hash, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
             if *n > was && was < 3 {
                 let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
+                let _ = std::fs::write(dir.join(format!("{stem}_{was}.cdxil")), &bytes[..]);
             }
         }
     }
@@ -835,10 +852,9 @@ fn translate_programs(
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             // `VICTORY_EMIT_OUT=<dir>`: each emitted shader's DXIL, to read with `dxc -dumpbin`
-                            if let Some(dir) = std::env::var_os("VICTORY_EMIT_OUT") {
+                            if let Some(dir) = checks.emit_out {
                                 let name: String = label().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                                let _ = std::fs::create_dir_all(&dir);
-                                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
+                                let _ = std::fs::write(dir.join(format!("{name}.dxil")), &shader.dxil);
                             }
                             let line = label();
                             if line.contains("02384a60fda6f2d0") {
@@ -951,14 +967,14 @@ fn check(
     }
     // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
-        && let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP")
+        && let Some(dir) = checks.emit_dump
     {
         let name: String = label()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
+            dir.join(format!("{}.dxil", &name[name.len().saturating_sub(100)..])),
             &shader.dxil,
         );
     }
@@ -1000,22 +1016,22 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
+            if let Some(dir) = checks.emit_dump {
                 let n = t
                     .failed
                     .get(&format!("validator: {first}"))
                     .map_or(0, |f| f.0);
                 if n < 3 {
                     let name = format!(
-                        "{dir}/{}_{n}",
+                        "{}_{n}",
                         first
                             .chars()
                             .filter(char::is_ascii_alphanumeric)
                             .take(40)
                             .collect::<String>()
                     );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
+                    let _ = std::fs::write(dir.join(format!("{name}.dxil")), &shader.dxil);
+                    let _ = std::fs::write(dir.join(format!("{name}.txt")), format!("{}\n{text}", label()));
                 }
             }
             t.fail(format!("validator: {first}"), label);
@@ -1239,7 +1255,7 @@ mod tests {
         // SAFETY: no other test in this binary touches the environment.
         unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
         let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
-        let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
+        let err = super::run(vec![missing], false, false, false, false, Some(1)).unwrap_err();
         // SAFETY: as above; unset so a later test's `run` is not refused.
         unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
         assert!(
