@@ -1,0 +1,13 @@
+[package]
+name = "victory-net"
+description = "Private two-player session, reliable events and movement snapshots for VIctory co-op."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
