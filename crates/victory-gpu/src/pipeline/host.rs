@@ -429,6 +429,7 @@ impl RootViewBinding {
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    trace: Option<Arc<victory_trace::ShaderCount>>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     pub(crate) root_cbvs: Vec<RootViewBinding>,
@@ -486,6 +487,15 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    #[inline]
+    pub(crate) fn trace_recorded(&self) {
+        if let Some(trace) = crate::run_trace::recorder() {
+            for stage in &self.stages {
+                if let Some(counter) = &stage.trace { counter.recorded(trace); }
+            }
+        }
+    }
+
     /// A host graphics pipeline with the state `g`, or one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         Self::build(shaders, g, None)
@@ -556,6 +566,7 @@ impl HostPipeline {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                trace: crate::run_trace::recorder().and_then(|r| r.register(shader.stage, &shader.hash)),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),

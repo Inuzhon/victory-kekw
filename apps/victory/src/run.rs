@@ -448,6 +448,18 @@ pub fn run(
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = victory_game::identify(&hash);
+    let _trace = if execute && victory_hle::run_trace::requested() {
+        let console_name = match console {
+            Console::SeriesS => "series-s",
+            Console::SeriesX => "series-x",
+        };
+        cfg.data_subdir("traces")
+            .and_then(|dir| victory_hle::run_trace::start(&dir, &hash, console_name).map_err(Into::into))
+            .inspect_err(|error| eprintln!("VIctory: could not start session trace: {error:#}"))
+            .ok()
+    } else {
+        None
+    };
     match build {
         Some(build) => {
             println!("build          {} ({hash})", build.label);

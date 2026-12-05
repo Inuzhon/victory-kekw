@@ -1474,6 +1474,7 @@ impl Menu {
         match new_console(&shell, cwd.as_deref()) {
             Ok(()) => {
                 tracing::info!(command, ?then, "settings menu: restarting");
+                crate::run_trace::finish();
                 // Ended at once: std::process::exit runs the DLLs' unloading, which with
                 // Streamline loaded did not come back (a windowless leftover process).
                 // SAFETY: this process, with nothing of its own left to save.
@@ -1728,6 +1729,7 @@ impl Menu {
             SAVE_QUIT => {
                 if self.save() {
                     tracing::info!("settings menu: saved, closing the game");
+                    crate::run_trace::finish();
                     // Ended at once, as a restart ends it (`restart_as` says why).
                     // SAFETY: this process, with nothing of its own left to save.
                     #[cfg(windows)]

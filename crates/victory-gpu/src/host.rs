@@ -1306,6 +1306,7 @@ fn worked() -> u64 {
 fn stood(since: std::time::Instant) {
     let us = since.elapsed().as_micros() as u64;
     CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    if let Some(trace) = crate::run_trace::recorder() { trace.waited(us); }
     crate::texture::ahead::submit_waited(us);
 }
 
@@ -16159,6 +16160,7 @@ struct Meter {
     /// the last frame-rate line, in ms: what the average hides (stutter).
     last: std::time::Instant,
     seen_present: bool,
+    trace_cursor: victory_trace::FrameCursor,
     window: u64,
     budget: pacing::Window,
     samples: Option<Vec<u128>>,
@@ -16246,6 +16248,7 @@ impl Meter {
             table_slot_frames: 0,
             last: now,
             seen_present: false,
+            trace_cursor: victory_trace::FrameCursor::default(),
             window: 0,
             budget: pacing::Window::default(),
             samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
@@ -16316,6 +16319,18 @@ impl Meter {
         }
         let elapsed_frame = now - self.last;
         let interval = self.seen_present.then_some(elapsed_frame);
+        if let Some(trace) = crate::run_trace::recorder() {
+            let (cache_hits, cache_misses) = crate::shader_cache::counts();
+            let work = victory_trace::Work {
+                draws: crate::draw::drawn(), dispatches: crate::draw::dispatched(),
+                dropped_commands: crate::draw::dropped_all(), cache_hits, cache_misses,
+                submit_work_us: worked(), ..Default::default()
+            };
+            let present = victory_trace::Present {
+                pending_pipelines: crate::pipeline::making(), first_hresult: first, retry_hresult: retry,
+            };
+            self.trace_cursor.present(trace, now, interval, crate::frame::current(), work, present);
+        }
         self.seen_present = true;
         self.budget.observe(interval, first, retry);
         if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {

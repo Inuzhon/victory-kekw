@@ -69,6 +69,8 @@ pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
 }
 pub mod fence;
 pub mod frame;
+#[cfg(windows)]
+pub mod run_trace;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

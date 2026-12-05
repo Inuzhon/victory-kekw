@@ -172,7 +172,11 @@ impl Shader {
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
                 let done = translate(&self.container, self.masked);
-                let ms = began.elapsed().as_millis() as u64;
+                let elapsed = began.elapsed();
+                let ms = elapsed.as_millis() as u64;
+                if let Some(trace) = crate::run_trace::recorder() {
+                    trace.preparation(self.stage, &self.hash, began, elapsed, done.is_ok());
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {

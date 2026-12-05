@@ -39,6 +39,8 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 #[cfg(windows)]
 pub use victory_gpu::cpu_mirror_files;
+#[cfg(windows)]
+pub use victory_gpu::run_trace;
 
 pub mod awake;
 pub mod modules;

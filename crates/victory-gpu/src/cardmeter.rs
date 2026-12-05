@@ -173,6 +173,9 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
+    if let Some(trace) = crate::run_trace::recorder() {
+        trace.gpu_window(frames as u64, [sync_us, syncs, check_us, checks, lists_us, lists]);
+    }
     let ms = |us: u64| us as f64 / 1e3 / frames;
     tracing::info!(
         "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
@@ -378,6 +381,9 @@ pub(crate) fn collect() {
                     n as f64 / frames,
                     us as f64 / n.max(1) as f64
                 );
+                if let Some(trace) = crate::run_trace::recorder() {
+                    trace.gpu_pipeline(m.frames as u64, name, n, us);
+                }
             }
         }
         m.frames = 0;

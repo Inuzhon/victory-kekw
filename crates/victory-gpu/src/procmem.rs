@@ -36,6 +36,8 @@ const BIGGEST: usize = 4;
 /// Blocks of the title's general allocator that are alive (`XMemAlloc`
 /// without a hook of the title's own: the layer's heap), and their bytes.
 static HEAP_BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn heap_block_bytes() -> u64 { HEAP_BLOCKS[1].load(Relaxed) }
 /// Physical-memory sections made (`XMemAllocatePhysicalPages`), and the
 /// bytes they reserve; their committed part is in the census.
 static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

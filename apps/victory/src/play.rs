@@ -177,6 +177,7 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_TRACE",
     "VICTORY_ALLOW_MODDED",
     "VICTORY_MENU_PAD",
     "VICTORY_NATIVE_MOUSE",
@@ -1905,6 +1906,7 @@ mod tests {
             assert!(!stale_switch(name), "{name}");
         }
         assert!(stale_switch("VICTORY_PRELOAD"));
+        assert!(!stale_switch("VICTORY_TRACE"));
         assert!(stale_switch("VICTORY_LOG_FILE"));
     }
 

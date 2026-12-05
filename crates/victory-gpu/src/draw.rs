@@ -624,6 +624,8 @@ pub(crate) struct State {
     pipeline: usize,
     /// `OMSetSampleMaskX`'s mask when it leaves samples out (`None`: all).
     sample_mask: Option<u64>,
+    /// Which pixel variant the last prepared graphics command actually bound.
+    trace_masked: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -2146,6 +2148,7 @@ impl State {
     pub(crate) fn clear_state(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         self.sample_mask = None;
+        self.trace_masked = false;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
@@ -2753,6 +2756,7 @@ impl State {
             .pixel_mask()
             .filter(|_| sample_mask_on())
             .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        self.trace_masked = masked.is_some() && crate::run_trace::recorder().is_some();
         let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
@@ -5227,6 +5231,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        p.trace_recorded();
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -7095,6 +7100,12 @@ impl State {
     }
 
     fn draw_bookkeeping(&mut self, p: Option<&HostPipeline>) {
+        let recorded = if self.trace_masked {
+            crate::pipeline::host_pipeline_masked(self.pipeline as This)
+        } else {
+            p
+        };
+        if let Some(recorded) = recorded { recorded.trace_recorded(); }
         if crate::barstat::on() {
             self.bar.other_work();
         }
@@ -7677,6 +7688,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            p.trace_recorded();
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
