@@ -845,6 +845,10 @@ impl MarkerMod {
                 && !avatar.ped.is_none()
                 && game.does_entity_exist(avatar.ped).unwrap_or(false)
             {
+                if avatar.seated.is_some() {
+                    avatar.last_pose = Some(Instant::now());
+                    return;
+                }
                 let speed = vector_length(frame.pose.velocity);
                 let ratio = (speed / 1.4).clamp(0.0, 1.5);
                 let _ = game.set_ped_desired_move_blend_ratio(avatar.ped, ratio);
@@ -865,6 +869,9 @@ impl MarkerMod {
             }
         } else {
             for avatar in self.avatars.values_mut() {
+                if avatar.seated.is_some() {
+                    continue;
+                }
                 let _ = game.set_ped_desired_move_blend_ratio(avatar.ped, 0.0);
                 if avatar
                     .last_pose
@@ -1158,19 +1165,38 @@ impl MarkerMod {
                 y: vehicle.origin[1],
                 z: vehicle.origin[2],
             };
-            let found = game
+            let mut found = game
                 .get_closest_vehicle(origin, 10.0, ModelHash(vehicle.model), 70)
                 .ok()
                 .filter(|found| {
                     !found.is_none() && game.does_entity_exist(*found).unwrap_or(false)
                 });
+            if found.is_none()
+                && let Some(local) = local_position(game)
+            {
+                found = game
+                    .get_closest_vehicle(
+                        Vector3 {
+                            x: local[0],
+                            y: local[1],
+                            z: local[2],
+                        },
+                        15.0,
+                        ModelHash(0),
+                        70,
+                    )
+                    .ok()
+                    .filter(|found| {
+                        !found.is_none() && game.does_entity_exist(*found).unwrap_or(false)
+                    });
+            }
             if let Some(found) = found
-                && game.set_ped_into_vehicle(ped, found, 0).is_ok()
+                && game.set_ped_into_vehicle(ped, found, -1).is_ok()
             {
                 car = found;
                 ped = game.player_ped_id().unwrap_or(ped);
                 host.log_info(&format!(
-                    "{MOD_NAME}: auto-seated local player in vehicle {} seat 0",
+                    "{MOD_NAME}: auto-seated local player in vehicle {} driver seat",
                     found.host_token()
                 ));
             }
@@ -1178,19 +1204,20 @@ impl MarkerMod {
         if car.is_none() || !game.does_entity_exist(car).unwrap_or(false) {
             return;
         }
-        let model = game.get_entity_model(car).map(|model| model.0).unwrap_or(0);
-        if model != vehicle.model {
-            return;
-        }
-        let Ok(at) = game.get_entity_coords(car) else { return };
-        if distance([at.x, at.y, at.z], vehicle.origin) > 10.0 {
-            return;
-        }
+        // The host's snapshot proves the shared vehicle exists. In the
+        // one-PC demo the local player may have chosen another saved car;
+        // seat the partner in the car actually being driven rather than
+        // refusing because the model differs.
+        let _model = game.get_entity_model(car).map(|model| model.0).unwrap_or(0);
         let driver = game
             .get_ped_in_vehicle_seat(car, -1)
             .unwrap_or(EntityRef::NONE);
+        let max_passengers = game
+            .entity_int_query(Native::GetVehicleMaxNumberOfPassengers, car)
+            .unwrap_or(3)
+            .clamp(1, 4);
         let seat = if driver == ped || !driver.is_none() {
-            (1..=3)
+            (0..max_passengers)
                 .find(|seat| game.is_vehicle_seat_free(car, *seat).unwrap_or(false))
                 .unwrap_or(0)
         } else {
@@ -1201,7 +1228,24 @@ impl MarkerMod {
             if avatar.ped.is_none() || avatar.player == local {
                 continue;
             }
-            if avatar.seated == Some((car, seat)) {
+            if avatar.seated.is_none()
+                && game
+                    .get_vehicle_ped_is_using(avatar.ped)
+                    .unwrap_or(EntityRef::NONE)
+                    == car
+                && let Ok(current) = game.entity_int_query(Native::GetSeatPedIsUsing, avatar.ped)
+                && current >= 0
+            {
+                avatar.seated = Some((car, current));
+                continue;
+            }
+            if let Some((seated_car, _)) = avatar.seated
+                && seated_car == car
+                && game
+                    .get_vehicle_ped_is_using(avatar.ped)
+                    .unwrap_or(EntityRef::NONE)
+                    == car
+            {
                 continue;
             }
             if avatar
