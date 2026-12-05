@@ -729,16 +729,16 @@ const FIRST_START: [&str; 2] = [
     "THE GAME IS DOING. KEEP IT ON: F2, OR F1 > WHAT LIMITS FPS (F2)",
 ];
 
-/// Whether this is the first start of this build here: its mark
-/// (`%LOCALAPPDATA%\victory\advisor-shown\<build>`) is written now, so the next start is not.
+/// Whether this is the first start of this build here: its mark in the VIctory home
+/// (`advisor-shown\<build>`) is written now, so the next start is not.
 /// `VICTORY_ADVISOR_FIRST=0`: never shown by itself.
 fn first_start_of_build() -> bool {
     if std::env::var_os("VICTORY_ADVISOR_FIRST").is_some_and(|v| v == "0") {
         return false;
     }
-    let Some(home) = std::env::var_os("LOCALAPPDATA") else { return false };
+    let Some(home) = super::menu::victory_home() else { return false };
     let build: String = env!("VICTORY_BUILD").chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    let mark = std::path::Path::new(&home).join("victory").join("advisor-shown").join(build);
+    let mark = home.join("advisor-shown").join(build);
     if mark.exists() {
         return false;
     }

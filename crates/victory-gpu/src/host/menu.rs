@@ -82,22 +82,22 @@ const RESET: usize = 2;
 const EXPORT: usize = 3;
 const IMPORT: usize = 4;
 const ABOUT_EXPORT: [&str; 3] = [
-    "MAKES A ZIP OF YOUR SAVE IN SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE. SEND THAT ZIP TO SHARE IT.",
+    "MAKES A ZIP OF YOUR SAVE IN THE SAVES FOLDER.",
+    "SAVES IS BESIDE THE GAME OR UNDER PORTABLE DATA.",
     "YOUR SAVE STAYS AS IT IS. GAME SETTINGS ARE LEFT OUT.",
 ];
 const ABOUT_IMPORT: [&str; 3] = [
-    "PUT A SAVE ZIP INTO SAVES, IN THE FOLDER OF",
-    "GAME_SCARLETT_MASTER.EXE, THEN PRESS ENTER HERE AND",
+    "PUT A SAVE ZIP INTO THE SAVES FOLDER AND PRESS ENTER.",
+    "SAVES IS BESIDE THE GAME OR UNDER PORTABLE DATA.",
     "PICK IT FROM THE LIST. YOUR GAME SETTINGS ARE KEPT.",
 ];
 /// The list IMPORT SAVE opens: the saves in `Saves`, then a line back to the settings.
 const PICK_TITLE: &str = "IMPORT SAVE                       ESC GOES BACK";
 const PICK_HELP: &str = "UP/DOWN PICK  ENTER TWICE IMPORTS IT";
-const PICK_NONE: &str = "  NONE YET: PUT A SAVE ZIP INTO SAVES IN THE GAME FOLDER";
+const PICK_NONE: &str = "  NONE YET. PUT A SAVE ZIP INTO THE SAVES FOLDER.";
 const PICK_BACK: &str = "BACK TO THE SETTINGS";
 const ABOUT_PICK: [&str; 3] = [
-    "THE SAVE ZIPS IN SAVES, IN THE GAME FOLDER, NEWEST FIRST.",
+    "THE SAVE ZIPS IN THE SAVES FOLDER, NEWEST FIRST.",
     "ENTER TWICE: THE GAME RESTARTS WITH THE SAVE PICKED.",
     "YOUR OLD SAVE IS ZIPPED INTO SAVES FIRST, SO IT IS KEPT.",
 ];
@@ -563,7 +563,7 @@ const ACTIONS: [&str; 9] = [
     "PRELOAD SHADERS (RESTARTS THE GAME)",
     "CLEAR SHADER CACHE (RESTARTS THE GAME)",
     "RESET ALL TO PLAY DEFAULTS",
-    "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)",
+    "EXPORT SAVE (TO THE SAVES FOLDER)",
     "IMPORT SAVE (PICK FROM SAVES)",
     "CLOSE",
     "SAVE AND CLOSE GAME",
@@ -622,10 +622,16 @@ fn get(var: &str) -> String {
 /// however the game was started (a script, another launcher), the one `victory play` reads at
 /// every start, `victory-settings.txt` in `VICTORY_HOME` or `%LOCALAPPDATA%\victory`.
 fn settings_file() -> Option<std::path::PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
-    set("VICTORY_MENU_FILE")
-        .or_else(|| set("VICTORY_HOME").map(|home| home.join("victory-settings.txt")))
-        .or_else(|| set("LOCALAPPDATA").map(|base| base.join("victory").join("victory-settings.txt")))
+    env_path("VICTORY_MENU_FILE").or_else(|| victory_home().map(|home| home.join("victory-settings.txt")))
+}
+
+fn env_path(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// The per-user home or the launcher-selected portable home.
+pub(super) fn victory_home() -> Option<std::path::PathBuf> {
+    env_path("VICTORY_HOME").or_else(|| env_path("LOCALAPPDATA").map(|base| base.join("victory")))
 }
 
 /// The first start of a new victory.exe: the seconds it plays before it starts
@@ -1547,7 +1553,7 @@ impl Menu {
                 self.note = if e.kind() == std::io::ErrorKind::NotFound {
                     "NOTHING TO EXPORT: THE GAME HAS NOT SAVED YET"
                 } else {
-                    "EXPORT FAILED: THE GAME FOLDER CANNOT BE WRITTEN"
+                    "EXPORT FAILED. THE SAVES FOLDER CANNOT BE WRITTEN"
                 }
                 .to_owned();
             }
@@ -2628,7 +2634,7 @@ mod tests {
         assert!(CONFIRM_PRELOAD.len() <= COLUMNS as usize);
         assert_eq!(ACTIONS[CLEAR], "CLEAR SHADER CACHE (RESTARTS THE GAME)");
         assert_eq!(ACTIONS[RESET], "RESET ALL TO PLAY DEFAULTS");
-        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO SAVES IN THE GAME FOLDER)");
+        assert_eq!(ACTIONS[EXPORT], "EXPORT SAVE (TO THE SAVES FOLDER)");
         assert_eq!(ACTIONS[IMPORT], "IMPORT SAVE (PICK FROM SAVES)");
         let pick = [PICK_TITLE, PICK_HELP, PICK_NONE, PICK_BACK, CONFIRM_IMPORT, "IMPORT FAILED: THAT ZIP IS DAMAGED OR NOT A SAVE"];
         for line in ABOUT_EXPORT.iter().chain(&ABOUT_IMPORT).chain(&ABOUT_PICK).chain(&ABOUT_CLEAR).chain(&pick).chain(&[CONFIRM_CLEAR]) {

@@ -166,6 +166,7 @@ const SETTINGS: &[(&str, &str)] = &[
 /// `%LOCALAPPDATA%` with `VICTORY_HOME` set (#472), and a named card was
 /// passed over for the one with the most memory.
 const KEPT: &[&str] = &[
+    "VICTORY_PORTABLE",
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
     "VICTORY_CONFIG",

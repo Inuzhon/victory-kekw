@@ -3,7 +3,7 @@
 //! A save is the title's data folder's `saves` (the game's save containers)
 //! and `storage` (its persistent local storage), under `<data>\<title id>`.
 //! Export writes them into one zip file in `Saves` beside the game's
-//! executable, to send as it is; another player puts that zip into their own
+//! executable or under the portable launcher's data directory. Another player puts that zip into their own
 //! `Saves` and picks it in the menu's list. An import is staged
 //! (`import-pending` in the data folder) and put in place at the next start,
 //! before the title runs: the running game holds its saves and would write
@@ -23,7 +23,7 @@ pub const PARTS: [&str; 2] = ["saves", "storage"];
 const NEEDED: &str = "saves";
 /// Where an import waits for the next start, in `<data>\<title id>`.
 const PENDING: &str = "import-pending";
-/// Backups go here when the game folder cannot be written.
+/// Backups go here when the share folder cannot be written.
 const BACKUPS: &str = "save-backups";
 /// The game keeps its own settings (picture, controls, sound) in a save container of this name
 /// (`SettingsProfileSettings~<id>`): never exported nor imported, and the player's own is kept
@@ -73,7 +73,7 @@ pub fn data() -> Option<PathBuf> {
     env("VICTORY_SAVE_DATA")
 }
 
-/// `Saves` beside the game's executable (`VICTORY_SAVE_SHARE`, set by [`start`]).
+/// The `Saves` folder chosen by the launcher (`VICTORY_SAVE_SHARE`, set by [`start`]).
 pub fn share() -> Option<PathBuf> {
     env("VICTORY_SAVE_SHARE")
 }
@@ -544,16 +544,15 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
 }
 
 /// At start, before the title runs: the folders the menu uses (`data`,
-/// `<data>\<title id>`; `Saves` in `game`, the executable's folder), and a
+/// `<data>\<title id>`; `share`, the folder for save ZIPs), and a
 /// staged import put in place. A line for the console, if one was.
-pub fn start(data: &Path, game: &Path) -> Option<String> {
-    let share = game.join("Saves");
+pub fn start(data: &Path, share: &Path) -> Option<String> {
     // SAFETY: set once at start, before the title's and our threads read them.
     unsafe {
         std::env::set_var("VICTORY_SAVE_DATA", data);
-        std::env::set_var("VICTORY_SAVE_SHARE", &share);
+        std::env::set_var("VICTORY_SAVE_SHARE", share);
     }
-    match apply(data, &share, &stamp()) {
+    match apply(data, share, &stamp()) {
         Ok(None) => None,
         Ok(Some(backup)) => {
             tracing::info!(backup = %backup.display(), "save import: put in place; the save it replaced was zipped first");

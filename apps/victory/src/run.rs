@@ -617,9 +617,15 @@ pub fn run(
     victory_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
+    // Keep the save ZIPs with a portable profile even when the dump is a separate folder.
+    let save_share = if std::env::var_os("VICTORY_PORTABLE").is_some_and(|v| v == "1") {
+        cfg.data_subdir("Saves")?
+    } else {
+        title_dir.join("Saves")
+    };
     // The F1 menu's save sharing, and an import it staged put in place before the title runs.
     if let Some(data) = storage.parent()
-        && let Some(line) = victory_hle::save_share::start(data, title_dir)
+        && let Some(line) = victory_hle::save_share::start(data, &save_share)
     {
         println!("saves          {line}");
     }
