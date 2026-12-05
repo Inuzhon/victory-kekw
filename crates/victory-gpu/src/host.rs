@@ -7440,6 +7440,7 @@ pub(crate) mod gaps;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
+mod modlayer;
 pub(crate) mod place;
 mod pacing;
 mod recycle;
@@ -16067,6 +16068,7 @@ struct Presenter {
     single: Option<crate::compose::Composer>,
     /// The numbers panel (F3), in every build.
     panel: panel::Panel,
+    mods: victory_mods_hud::ModLayer,
     /// What the card does for frame generation, for the first seconds.
     notice: panel::Notice,
     advisor: panel::Advisor,
@@ -17350,6 +17352,7 @@ impl Host {
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
             p.panel.draw(self, copy, &back, (width, height), format);
+            modlayer::draw(&mut p.mods, self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
             p.menu.draw(self, copy, &back, (width, height), format);
@@ -17641,6 +17644,7 @@ impl Host {
                 composer: None,
                 single: None,
                 panel: panel::Panel::new(),
+                mods: victory_mods_hud::ModLayer::new(),
                 notice: panel::Notice::new(),
                 advisor: panel::Advisor::new(),
                 menu: menu::Menu::new(),

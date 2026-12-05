@@ -911,6 +911,10 @@ impl Hub {
             one_pad: self.one_pad,
             pads_only: pads_only(),
             menu_open: victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
+            #[cfg(windows)]
+            captured_buttons: host::captured_game_buttons(),
+            #[cfg(not(windows))]
+            captured_buttons: 0,
         };
         let events = self
             .state()
@@ -957,6 +961,15 @@ struct InputRouting {
     one_pad: bool,
     pads_only: bool,
     menu_open: bool,
+    captured_buttons: u32,
+}
+
+impl InputRouting {
+    // Apply capture after merging real, emulated and mouse input. F1 already saw the raw pad.
+    fn gamepad(&self, mut pad: PadState) -> Value {
+        pad.buttons &= !self.captured_buttons;
+        Value::Pad(pad)
+    }
 }
 
 impl State {
@@ -984,7 +997,7 @@ impl State {
                 .flatten()
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            self.update(devices, FALLBACK, Some(routing.gamepad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, (!routing.pads_only).then_some(Value::Keys(keys)), now, &mut events);
             return events;
         }
@@ -1021,10 +1034,10 @@ impl State {
                     p
                 }
             });
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+            self.update(devices, slot, pad.map(|pad| routing.gamepad(pad)), now, &mut events);
         }
         let fallback = (!any_pad).then(|| {
-            Value::Pad(apply_trigger_overrides(
+            routing.gamepad(apply_trigger_overrides(
                 merged(merged(base_fallback, look), overlay.pad),
                 overlay.lt_override,
                 overlay.rt_override,
@@ -1874,6 +1887,8 @@ static READING: Table<33> = Table([
 ]);
 
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    victory_mods::input::register_reader(host::read_mod_input);
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
@@ -3404,6 +3419,7 @@ pub fn on_window_unfocused(hwnd: windows_sys::Win32::Foundation::HWND) {
     if !hwnd.is_null() && mouse_captured() && !mouse_captured_by(hwnd) {
         return;
     }
+    host::suspend_mod_input();
     MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     clear_map_inputs();
     lock(&UI_STATE).reset();
@@ -3527,6 +3543,7 @@ mod host {
 
     use super::xinput_route::XInputRoute;
     use super::*;
+    use victory_mods::input::VictoryInputV1;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -3581,14 +3598,97 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
+    fn game_buttons(bits: u16) -> u32 {
+        BUTTONS.iter().filter(|(host, _)| bits & host != 0)
+            .fold(0, |all, (_, bit)| all | bit)
+    }
+
+    pub(super) fn captured_game_buttons() -> u32 {
+        match victory_mods::input::captured_pad_buttons() {
+            0 => 0,
+            bits => game_buttons(bits),
+        }
+    }
+
+    fn add_mod_pad(reading: &mut VictoryInputV1, pad: &PadState) {
+        for &(host, bit) in &BUTTONS {
+            if pad.buttons & bit != 0 {
+                reading.pad_buttons |= u32::from(host);
+            }
+        }
+        let trigger = f32::from(XINPUT_GAMEPAD_TRIGGER_THRESHOLD) / 255.0;
+        if pad.left_trigger > trigger { reading.pad_buttons |= 1 << 16; }
+        if pad.right_trigger > trigger { reading.pad_buttons |= 1 << 17; }
+        let outside = |x: f32, y: f32, zone: u16| {
+            x.abs().max(y.abs()) > f32::from(zone) / f32::from(i16::MAX)
+        };
+        if outside(pad.left_x, pad.left_y, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)
+            || outside(pad.right_x, pad.right_y, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE) {
+            reading.pad_sticks = 1;
+        }
+    }
+
+    // Sample on the existing input thread. A companion tick only copies forty bytes.
+    #[derive(Default)]
+    struct ModInput {
+        visible: VictoryInputV1,
+        held_at_focus: VictoryInputV1,
+        suspended: bool,
+    }
+
+    impl ModInput {
+        fn suspend(&mut self) {
+            self.visible = VictoryInputV1::default();
+            self.suspended = true;
+        }
+
+        fn sample(&mut self, raw: VictoryInputV1) {
+            // A key held through Alt+Tab or closing F1 is not a new mod shortcut.
+            if self.suspended {
+                self.held_at_focus = raw;
+                self.suspended = false;
+            }
+            self.visible = raw;
+            for (visible, held) in self.visible.keys.iter_mut().zip(&mut self.held_at_focus.keys) {
+                *held &= *visible;
+                *visible &= !*held;
+            }
+            self.held_at_focus.pad_buttons &= raw.pad_buttons;
+            self.held_at_focus.pad_sticks &= raw.pad_sticks;
+            self.visible.pad_buttons &= !self.held_at_focus.pad_buttons;
+            self.visible.pad_sticks &= !self.held_at_focus.pad_sticks;
+        }
+    }
+
+    static MOD_INPUT: LazyLock<Mutex<ModInput>> = LazyLock::new(Mutex::default);
+
+    fn mod_input_focused() -> bool {
+        let (open, pending) = victory_gpu::settings_pad_capture();
+        // SAFETY: this just queries the current foreground window.
+        let foreground = unsafe { GetForegroundWindow() };
+        !open && !pending && super::super::lifecycle::foreground_title_window(foreground)
+    }
+
+    pub(super) fn read_mod_input() -> VictoryInputV1 {
+        let focused = mod_input_focused();
+        let mut input = lock(&MOD_INPUT);
+        if !focused {
+            input.suspend();
+        }
+        input.visible
+    }
+
+    pub(super) fn suspend_mod_input() {
+        if victory_mods::active() {
+            lock(&MOD_INPUT).suspend();
+        }
+    }
+
     /// Raw values, no dead zone: titles apply their own.
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
         let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
         PadState {
-            buttons: BUTTONS
-                .iter()
-                .filter(|(host, _)| pad.wButtons & host != 0)
-                .fold(0, |all, (_, bit)| all | bit),
+            buttons: game_buttons(pad.wButtons),
             left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
             right_trigger: f32::from(pad.bRightTrigger) / 255.0,
             left_x: stick(pad.sThumbLX),
@@ -3670,6 +3770,8 @@ mod host {
         menu_pad: menu_pad::MenuPad,
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
+        /// Physical buttons and sticks for Lua, before settings, replay, or keyboard bindings.
+        mod_pads: VictoryInputV1,
         hid_slots: [Option<u64>; PADS],
         pad_activity: PadActivity,
     }
@@ -3914,7 +4016,9 @@ mod host {
         }
 
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            if controls() == Controls::Keyboard {
+            let keyboard_only = controls() == Controls::Keyboard;
+            let mods = victory_mods::active();
+            if keyboard_only && (!mods || slot != 0) {
                 return None;
             }
             // XInput first; HID pads take the slots XInput leaves free: PlayStation pads (PS4
@@ -3929,16 +4033,17 @@ mod host {
                     super::native_mouse_enabled(),
                     super::mnk::enabled(),
                 );
-                let xinput = if route == XInputRoute::Gameplay {
+                let xinput = if route == XInputRoute::Gameplay || mods {
                     std::array::from_fn(|slot| self.xinput(slot))
                 } else {
                     [None; PADS]
                 };
+                let gameplay_xinput = if route == XInputRoute::Gameplay { xinput } else { [None; PADS] };
                 let sony = if dualsense_only { Mode::Both } else { super::playstation::mode() };
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
                 let previous_hid = self.hid_slots[0];
-                self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
+                self.pads = super::playstation::slots(hid_mode, gameplay_xinput, &mut self.hid_slots, || {
                     let mut pads =
                         if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
                     if generic {
@@ -3953,6 +4058,29 @@ mod host {
                 {
                     *free = Some(stadia);
                 }
+                if mods {
+                    self.mod_pads = VictoryInputV1::default();
+                    for pad in self.pads.iter().flatten() {
+                        add_mod_pad(&mut self.mod_pads, pad);
+                    }
+                    // Legacy mouse bindings reserve XInput for F1; selecting DualSense
+                    // also hides XInput from the title. Lua still sees physical input.
+                    if route != XInputRoute::Gameplay {
+                        for pad in xinput.iter().flatten() {
+                            add_mod_pad(&mut self.mod_pads, pad);
+                        }
+                    }
+                    // Auto mode prefers XInput for gameplay. A second, real Sony HID
+                    // controller can drive mods without changing the title's slot ownership.
+                    if sony == Mode::Auto && gameplay_xinput.iter().any(Option::is_some) {
+                        for (_, pad) in super::playstation::pads() {
+                            add_mod_pad(&mut self.mod_pads, &pad);
+                        }
+                    }
+                }
+                if keyboard_only {
+                    return None;
+                }
                 let mode = victory_gpu::settings_pad_mode();
                 // XInput and Sony HID can trade slot zero without an empty sample in between.
                 if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
@@ -3964,7 +4092,7 @@ mod host {
                     && mode != victory_gpu::SettingsPadMode::Off
                     && self.pads[0].is_none()
                 {
-                    menu_only = self.xinput(0);
+                    menu_only = if mods { xinput[0] } else { self.xinput(0) };
                     &mut menu_only
                 } else {
                     &mut self.pads[0]
@@ -3991,6 +4119,25 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            let physical = if victory_mods::active() {
+                // Include keyboard and mouse for mods even when gameplay uses
+                // controller prompts. Reuse this sampling in the title path below.
+                let mut reading = self.mod_pads;
+                if mod_input_focused() {
+                    for vk in 1..=0xfe {
+                        if super::mnk::physical_key_held(vk) {
+                            reading.set_key(vk);
+                        }
+                    }
+                    lock(&MOD_INPUT).sample(reading);
+                    Some(reading)
+                } else {
+                    lock(&MOD_INPUT).suspend();
+                    None
+                }
+            } else {
+                None
+            };
             // The F1 settings menu takes the keyboard while it is shown.
             if matches!(controls(), Controls::Gamepad | Controls::DualSense)
                 || victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -4004,8 +4151,14 @@ mod host {
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                    .filter(|&vk| {
+                        let held = physical.as_ref().map_or_else(
+                            // SAFETY: plain query.
+                            || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0,
+                            |reading| reading.key_down(vk),
+                        );
+                        held && !victory_mods::input::key_captured(vk)
+                    })
                     .collect();
                 down.extend(held);
             }
@@ -4027,6 +4180,10 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            // A physical pad can be sampled exclusively for the mod's input API.
+            if controls() == Controls::Keyboard {
+                return;
+            }
             // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
@@ -4034,7 +4191,7 @@ mod host {
                 }
                 return;
             }
-            if matches!(controls(), Controls::Keyboard | Controls::DualSense) {
+            if controls() == Controls::DualSense {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -4124,6 +4281,7 @@ mod host {
                 down.push(vk);
             }
         }
+        down.retain(|&vk| !victory_mods::input::key_captured(vk));
         down
     }
 
@@ -4242,6 +4400,65 @@ mod host {
             let window = GetForegroundWindow();
             GetWindowThreadProcessId(window, &mut process);
             (process == GetCurrentProcessId()).then_some(window)
+        }
+    }
+
+    #[test]
+    fn mod_input_rearms_each_key_and_button_after_settings_or_focus_loss() {
+        let mut input = ModInput::default();
+        let mut raw = VictoryInputV1 { pad_buttons: 0x1000, pad_sticks: 1, ..Default::default() };
+        raw.set_key(b'A');
+        input.sample(raw);
+        assert_eq!(input.visible, raw);
+        input.suspend();
+        assert_eq!(input.visible, VictoryInputV1::default());
+        input.sample(raw);
+        assert_eq!(input.visible, VictoryInputV1::default());
+        raw.set_key(b'B');
+        raw.pad_buttons |= 0x2000;
+        input.sample(raw);
+        assert!(input.visible.key_down(b'B'));
+        assert!(!input.visible.key_down(b'A'));
+        assert_eq!(input.visible.pad_buttons, 0x2000);
+        input.sample(VictoryInputV1::default());
+        input.sample(raw);
+        assert_eq!(input.visible, raw);
+    }
+
+    #[test]
+    fn mod_input_roundtrips_all_physical_buttons_and_combines_pads() {
+        let mut reading = VictoryInputV1::default();
+        for &(host_button, game_button) in &BUTTONS {
+            let mut single = VictoryInputV1::default();
+            let pad = PadState { buttons: game_button, ..PadState::default() };
+            add_mod_pad(&mut single, &pad);
+            assert_eq!(single.pad_buttons, u32::from(host_button));
+            assert_eq!(game_buttons(host_button), game_button);
+            add_mod_pad(&mut reading, &pad);
+        }
+        assert_eq!(reading.pad_buttons, 0xf3ff);
+        add_mod_pad(&mut reading, &PadState {
+            left_trigger: 30.0 / 255.0, right_trigger: 1.0, right_x: 0.1, ..PadState::default()
+        });
+        assert_eq!(reading.pad_buttons, 0x2_f3ff);
+        assert_eq!(reading.pad_sticks, 0);
+        add_mod_pad(&mut reading, &PadState { left_trigger: 1.0, left_x: -0.5, ..PadState::default() });
+        assert_eq!(reading.pad_buttons, 0x3_f3ff);
+        assert_eq!(reading.pad_sticks, 1);
+    }
+
+    #[test]
+    fn mod_input_dualsense_and_xinput_report_the_same_south_button() {
+        let mut sony_report = [0; 64];
+        sony_report[0] = 1;
+        sony_report[1..5].fill(128);
+        sony_report[8] = 0x28; // Cross, d-pad centered.
+        let sony = super::playstation::parse(super::playstation::Sony::DualSense, &sony_report, false).unwrap();
+        let xbox = convert(&XINPUT_GAMEPAD { wButtons: XINPUT_GAMEPAD_A, ..Default::default() });
+        for pad in [sony, xbox] {
+            let mut reading = VictoryInputV1::default();
+            add_mod_pad(&mut reading, &pad);
+            assert_eq!(reading.pad_buttons, 0x1000);
         }
     }
 
@@ -4804,11 +5021,34 @@ mod tests {
     }
 
     #[test]
+    fn mod_input_capture_filters_single_physical_and_fallback_pads_after_merging() {
+        let overlay = PadOverlay {
+            pad: PadState { buttons: Y, ..Default::default() }, ..Default::default()
+        };
+        for (one_pad, physical, slot) in [(true, true, FALLBACK), (false, true, 0), (false, false, FALLBACK)] {
+            let (hub, _) = fake_with(one_pad);
+            let mut pads = [None; PADS];
+            if physical {
+                pads[0] = Some(PadState { buttons: A | B, ..Default::default() });
+            }
+            for blocked in [A | Y, 0] {
+                let routing = InputRouting { one_pad, pads_only: true, menu_open: false, captured_buttons: blocked };
+                hub.state().poll(&hub.devices, routing, pads, Vec::new(), None, overlay);
+                let r = current(hub, GAMEPAD_KIND, slot).unwrap();
+                let visible = pad(r).buttons;
+                release(r);
+                let combined = if physical { A | B | Y } else { Y };
+                assert_eq!(visible, combined & !blocked);
+            }
+        }
+    }
+
+    #[test]
     fn captured_mouse_drives_the_pad_without_exposing_a_mouse_device() {
         let (hub, _) = fake_with(true);
         let mut raw_mouse = MouseState::default();
         let poll = |sample, menu_open, pads, one_pad| {
-            let routing = InputRouting { one_pad, pads_only: true, menu_open };
+            let routing = InputRouting { one_pad, pads_only: true, menu_open, captured_buttons: 0 };
             hub.state().poll(&hub.devices, routing, pads, vec![key(b'W')], sample, PadOverlay::default());
             assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
             assert_eq!(current(hub, KEYBOARD_KIND, KEYBOARD), Err(DEVICE_DISCONNECTED));

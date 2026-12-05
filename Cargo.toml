@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 victory-core = { path = "crates/victory-core" }
+victory-mods = { path = "crates/victory-mods" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
@@ -25,6 +26,7 @@ victory-game = { path = "crates/victory-game" }
 victory-trace = { path = "crates/victory-trace" }
 
 # External crates
+palmhook-host = { git = "https://github.com/ifBars/palmhook", rev = "36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37" }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }

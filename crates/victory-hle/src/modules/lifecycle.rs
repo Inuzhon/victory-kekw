@@ -850,6 +850,8 @@ extern "system" fn window_proc(
     // message goes on to the title's own procedure as before.
     let _ = super::gameinput::mnk::note_button(message, wparam);
     let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    let mod_owned = victory_mods::active()
+        && mod_owns_message(hwnd, message, wparam, lparam, f1_open, victory_mods::input::key_captured);
     match message {
         wm::WM_SETCURSOR => {
             if super::gameinput::native_mouse_enabled()
@@ -903,7 +905,7 @@ extern "system" fn window_proc(
             let (x, y) = client_xy(lparam);
             super::gameinput::on_ui_mouse_move(hwnd, x, y, client_size(hwnd));
         }
-        wm::WM_LBUTTONDOWN => {
+        wm::WM_LBUTTONDOWN if !mod_owned => {
             MOUSE_DRAGGING.store(false, Ordering::Relaxed);
             capture_mouse(hwnd, true);
             if !f1_open {
@@ -924,14 +926,14 @@ extern "system" fn window_proc(
                 release_drag_capture(hwnd);
             }
         }
-        wm::WM_RBUTTONDOWN if !f1_open => {
+        wm::WM_RBUTTONDOWN if !f1_open && !mod_owned => {
             let (x, y) = client_xy(lparam);
             super::gameinput::on_ui_rbutton_down(hwnd, x, y, client_size(hwnd));
         }
         wm::WM_RBUTTONUP => {
             super::gameinput::on_rbutton_up();
         }
-        wm::WM_MBUTTONDOWN if !f1_open => {
+        wm::WM_MBUTTONDOWN if !f1_open && !mod_owned => {
             let (x, y) = client_xy(lparam);
             super::gameinput::on_ui_mbutton_down(hwnd, x, y, client_size(hwnd));
             if crate::mousehook::is_map_active() && super::gameinput::menu_mouse_enabled() {
@@ -945,7 +947,7 @@ extern "system" fn window_proc(
                 release_drag_capture(hwnd);
             }
         }
-        wm::WM_XBUTTONDOWN if !f1_open => {
+        wm::WM_XBUTTONDOWN if !f1_open && !mod_owned => {
             let button = ((wparam >> 16) & 0xffff) as u16;
             super::gameinput::on_ui_xbutton_down(button);
         }
@@ -1056,6 +1058,9 @@ extern "system" fn window_proc(
         pos.y = OFFSCREEN;
         pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
+    if mod_owned {
+        return 0;
+    }
     // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
     // or mouse message either. It took those as "a keyboard is in use" and showed its key
     // prompts, although it was given no keyboard device (`gameinput::pads_only`).
@@ -1074,6 +1079,14 @@ extern "system" fn window_proc(
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
+        // Mouse messages also carry the held-button bitmap while the pointer moves.
+        let wparam = if !f1_open && victory_mods::active()
+            && (wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST).contains(&message)
+        {
+            mod_mouse_wparam(wparam, super::gameinput::mnk::mouse_flag_captured)
+        } else {
+            wparam
+        };
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
 }
@@ -1231,9 +1244,118 @@ fn keys_or_mouse(message: u32) -> bool {
     message == 0x00FF || (0x0100..=0x0109).contains(&message) || (0x0200..=0x020E).contains(&message)
 }
 
+#[cfg(windows)]
+fn mod_mouse_wparam(mut flags: usize, captured: impl Fn(u8) -> bool) -> usize {
+    // MK flags are distinct from VK values. Preserve wheel delta / X-button ID in the high word.
+    for (bit, vk) in [(1, 1), (2, 2), (4, 0x10), (8, 0x11), (16, 4), (32, 5), (64, 6)] {
+        if flags & bit != 0 && captured(vk) {
+            flags &= !bit;
+        }
+    }
+    flags
+}
+
+#[cfg(windows)]
+fn mod_owns_message(
+    hwnd: HWND, message: u32, wparam: usize, lparam: isize,
+    f1_open: bool, is_captured: impl Fn(u8) -> bool,
+) -> bool {
+    use std::{cell::RefCell, collections::BTreeSet};
+    thread_local! {
+        // The game must get the release of a press it saw before a mod opened.
+        // Conversely, never deliver an orphan release when a mod closes on press.
+        static HIDDEN: RefCell<BTreeSet<(usize, u8)>> = const { RefCell::new(BTreeSet::new()) };
+    }
+    if matches!(message, wm::WM_KILLFOCUS | wm::WM_NCDESTROY) {
+        HIDDEN.with_borrow_mut(|held| held.retain(|(window, _)| *window != hwnd as usize));
+        return false;
+    }
+    let Some(vk) = mod_message_key(message, wparam, lparam) else { return false; };
+    let captured = !f1_open && is_captured(vk);
+    HIDDEN.with_borrow_mut(|held| {
+        let key = (hwnd as usize, vk);
+        match message {
+            wm::WM_KEYUP | wm::WM_SYSKEYUP | wm::WM_LBUTTONUP | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONUP | wm::WM_XBUTTONUP => held.remove(&key),
+            wm::WM_CHAR | wm::WM_DEADCHAR | wm::WM_SYSCHAR | wm::WM_SYSDEADCHAR => {
+                captured || held.contains(&key)
+            }
+            wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if lparam & (1 << 30) != 0 => {
+                captured || held.contains(&key)
+            }
+            _ => {
+                if captured { held.insert(key); } else { held.remove(&key); }
+                captured
+            }
+        }
+    })
+}
+
+/// Character messages carry a character in wParam, but retain the originating
+/// scan code in lParam. Keep capture correct for translated text and modifiers.
+#[cfg(windows)]
+fn mod_message_key(message: u32, wparam: usize, lparam: isize) -> Option<u8> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    let physical = || {
+        let scan = ((lparam >> 16) & 0xff) as u32;
+        if scan == 0 { return None; }
+        let extended = if lparam & (1 << 24) == 0 { 0 } else { 0xe000 };
+        // SAFETY: this is a keyboard-layout query; zero means no mapping.
+        u8::try_from(unsafe { MapVirtualKeyW(scan | extended, MAPVK_VSC_TO_VK_EX) })
+            .ok().filter(|&vk| vk != 0)
+    };
+    match message {
+        wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_SYSKEYDOWN | wm::WM_SYSKEYUP => {
+            let vk = u8::try_from(wparam).ok()?;
+            if (0x10..=0x12).contains(&vk) { physical().or(Some(vk)) } else { Some(vk) }
+        }
+        wm::WM_CHAR | wm::WM_DEADCHAR | wm::WM_SYSCHAR | wm::WM_SYSDEADCHAR => physical(),
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_LBUTTONDBLCLK => Some(1),
+        wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_RBUTTONDBLCLK => Some(2),
+        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP | wm::WM_MBUTTONDBLCLK => Some(4),
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP | wm::WM_XBUTTONDBLCLK => match wparam >> 16 {
+            1 => Some(5),
+            2 => Some(6),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn mod_input_window_ownership_keeps_key_releases_paired_and_respects_f1() {
+        let owns = |message, held, f1| {
+            mod_owns_message(std::ptr::null_mut(), message, b'E' as usize, 0, f1, |_| held)
+        };
+        assert!(!owns(wm::WM_KEYDOWN, false, false));
+        assert!(!owns(wm::WM_KEYUP, true, false));
+        assert!(owns(wm::WM_KEYDOWN, true, false));
+        assert!(owns(wm::WM_KEYUP, false, false));
+        assert!(!owns(wm::WM_KEYDOWN, true, true));
+        assert!(!owns(wm::WM_KEYUP, true, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mod_input_window_keys_and_all_five_mouse_buttons() {
+        for (msg, key, wparam) in [
+            (wm::WM_LBUTTONDOWN, 1, 0), (wm::WM_RBUTTONUP, 2, 0),
+            (wm::WM_MBUTTONDBLCLK, 4, 0), (wm::WM_XBUTTONUP, 5, 1 << 16),
+            (wm::WM_XBUTTONDOWN, 6, 2 << 16), (wm::WM_KEYDOWN, 0x57, 0x57),
+            (wm::WM_SYSKEYUP, 0x77, 0x77),
+        ] {
+            assert_eq!(mod_message_key(msg, wparam, 0), Some(key));
+        }
+        assert_eq!(mod_message_key(wm::WM_CHAR, b'w' as usize, 0), None);
+        assert_eq!(mod_message_key(wm::WM_CHAR, 0x0d, 0x1c << 16), Some(0x0d));
+        assert_eq!(mod_message_key(wm::WM_KEYDOWN, 0x11, 0x11d << 16), Some(0xa3));
+        assert_eq!(mod_mouse_wparam(0x0002_007f, |vk| matches!(vk, 1 | 4 | 5)), 0x0002_004e);
+    }
 
     #[test]
     fn mouse_reference_handles_focus_reset_and_warp() {

@@ -66,6 +66,29 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
+/// The settings menu accepts Unicode package names alongside its Latin labels.
+pub(super) fn menu_glyph(c: char) -> [u8; 7] {
+    if c.is_ascii() { return glyph(c.to_ascii_uppercase() as u8); }
+    match c.to_uppercase().next() {
+        Some('А') => glyph(b'A'), Some('В') => glyph(b'B'), Some('Е') => glyph(b'E'),
+        Some('К') => glyph(b'K'), Some('М') => glyph(b'M'), Some('Н') => glyph(b'H'),
+        Some('О') => glyph(b'O'), Some('Р') => glyph(b'P'), Some('С') => glyph(b'C'),
+        Some('Т') => glyph(b'T'), Some('Х') => glyph(b'X'),
+        Some('Б') => [31,16,16,30,17,17,30], Some('Г') => [31,16,16,16,16,16,16],
+        Some('Д') => [6,10,10,10,10,31,17], Some('Ё') => [10,0,31,16,30,16,31],
+        Some('Ж') => [21,21,14,4,14,21,21], Some('З') => [14,17,1,6,1,17,14],
+        Some('И') => [17,17,19,21,25,17,17], Some('Й') => [10,4,17,19,21,25,17],
+        Some('Л') => [7,9,9,9,9,9,17], Some('П') => [31,17,17,17,17,17,17],
+        Some('У') => [17,17,17,15,1,2,12], Some('Ф') => [4,14,21,21,14,4,4],
+        Some('Ц') => [18,18,18,18,18,31,1], Some('Ч') => [17,17,17,15,1,1,1],
+        Some('Ш') => [21,21,21,21,21,21,31], Some('Щ') => [21,21,21,21,21,31,1],
+        Some('Ъ') => [24,8,8,14,9,9,14], Some('Ы') => [17,17,17,29,21,21,29],
+        Some('Ь') => [16,16,16,30,17,17,30], Some('Э') => [14,17,1,7,1,17,14],
+        Some('Ю') => [18,21,21,29,21,21,18], Some('Я') => [15,17,17,15,5,9,17],
+        _ => glyph(b'?'),
+    }
+}
+
 /// The bytes of a black and a white pixel of a swap chain's format.
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {

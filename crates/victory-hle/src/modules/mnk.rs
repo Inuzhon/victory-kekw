@@ -33,10 +33,37 @@ fn held_with_async_state(vk: u8, async_down: bool) -> bool {
 }
 
 /// Also consult the window's button events so a missed async read cannot drop a trigger.
-pub(super) fn key_held(vk: u8) -> bool {
+pub(super) fn physical_key_held(vk: u8) -> bool {
     // SAFETY: this queries the state of a Win32 virtual key.
     let async_down = (unsafe { GetAsyncKeyState(i32::from(vk)) }) < 0;
     held_with_async_state(vk, async_down)
+}
+
+/// The title's legacy bindings and native mouse overlays share the mod capture mask.
+pub(super) fn key_held(vk: u8) -> bool {
+    if victory_mods::input::key_captured(vk) {
+        return false;
+    }
+    if victory_mods::active() && (0x10..=0x12).contains(&vk) {
+        let left = 0xa0 + 2 * (vk - 0x10);
+        return [left, left + 1].into_iter().any(|side| {
+            !victory_mods::input::key_captured(side) && physical_key_held(side)
+        });
+    }
+    physical_key_held(vk)
+}
+
+/// WM_MOUSEMOVE encodes one Shift / Ctrl flag for both physical modifier keys.
+pub(crate) fn mouse_flag_captured(vk: u8) -> bool {
+    let captured = victory_mods::input::key_captured;
+    if captured(vk) {
+        return true;
+    }
+    if matches!(vk, 0x10 | 0x11) {
+        let left = 0xa0 + 2 * (vk - 0x10);
+        return (captured(left) || captured(left + 1)) && !key_held(vk);
+    }
+    false
 }
 
 /// Forgets every button: the focus is gone, so no `WM_*BUTTONUP` is coming.

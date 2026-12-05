@@ -285,6 +285,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libmimalloc-sys"
 version = "0.1.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -364,6 +374,16 @@ name = "opus-pure"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
+
+[[package]]
+name = "palmhook-host"
+version = "0.3.0"
+source = "git+https://github.com/ifBars/palmhook?rev=36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37#36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "windows-sys",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -715,6 +735,7 @@ dependencies = [
  "victory-game",
  "victory-hle",
  "victory-loader",
+ "victory-mods",
  "victory-pe",
  "victory-shader",
  "walkdir",
@@ -762,6 +783,8 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-formats",
+ "victory-mods",
+ "victory-mods-hud",
  "victory-pipeline",
  "victory-shader",
  "victory-trace",
@@ -783,6 +806,7 @@ dependencies = [
  "victory-formats",
  "victory-gpu",
  "victory-loader",
+ "victory-mods",
  "victory-pe",
  "windows",
  "windows-core",
@@ -802,6 +826,28 @@ dependencies = [
  "victory-core",
  "victory-pe",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-mods"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "palmhook-host",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "victory-core",
+]
+
+[[package]]
+name = "victory-mods-hud"
+version = "0.1.0"
+dependencies = [
+ "palmhook-host",
+ "tracing",
+ "windows",
 ]
 
 [[package]]

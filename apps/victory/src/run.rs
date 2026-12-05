@@ -845,8 +845,16 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
+    let image = Arc::new(image);
+    // SAFETY: the title has not run. This Arc keeps the mapped image alive
+    // until the session guard has shut down, including on join/spawn failure.
+    let _mods = unsafe { victory_mods::Session::start(image.base(), image.info().size_of_image as usize, &hash) }
+        .unwrap_or_else(|error| {
+            eprintln!("VIctory mods: {error:#}. Starting the game without Palmhook.");
+            None
+        });
     // SAFETY: imports are bound; from here on we run title code.
-    let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    let main = unsafe { Arc::clone(&image).spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
