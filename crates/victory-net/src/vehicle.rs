@@ -112,6 +112,28 @@ pub struct VehicleAuthority {
     rejected_poses: u64,
 }
 
+impl VehicleSnapshot {
+    /// The seat this player holds in the published vehicle.
+    pub fn seat_of(&self, player: PlayerId) -> Option<Seat> {
+        if self.driver == player {
+            return Some(Seat::DRIVER);
+        }
+        self.seats
+            .iter()
+            .position(|seat| *seat == Some(player))
+            .map(|index| Seat(index as i8))
+    }
+
+    /// First free passenger seat, for a local car whose driver is the local
+    /// player and whose remote avatar must ride beside them.
+    pub fn free_passenger(&self) -> Option<Seat> {
+        self.seats
+            .iter()
+            .position(|seat| seat.is_none())
+            .map(|index| Seat(index as i8))
+    }
+}
+
 impl VehicleAuthority {
     pub fn new(id: VehicleId, members: impl IntoIterator<Item = PlayerId>) -> Self {
         Self {
@@ -386,6 +408,28 @@ mod tests {
             vehicle.request(PlayerId(1), Seat(0), 2),
             Err(SeatDenied::DriverMustLeaveFirst)
         ));
+    }
+
+    #[test]
+    fn snapshot_reports_seats_and_the_first_free_passenger() {
+        let snapshot = VehicleSnapshot {
+            id: VehicleId(1),
+            model: 3098136493,
+            generation: 2,
+            driver: PlayerId(1),
+            seats: [Some(PlayerId(2)), None, None, None],
+            origin: [0.0; 3],
+            origin_heading: 0.0,
+            pose: VehiclePose {
+                position: [0.0; 3],
+                velocity: [0.0; 3],
+                heading: 0.0,
+                time_ms: 0,
+            },
+        };
+        assert_eq!(snapshot.seat_of(PlayerId(1)), Some(Seat::DRIVER));
+        assert_eq!(snapshot.seat_of(PlayerId(2)), Some(Seat(0)));
+        assert_eq!(snapshot.free_passenger(), Some(Seat(1)));
     }
 
     #[test]
