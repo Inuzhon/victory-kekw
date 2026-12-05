@@ -548,6 +548,13 @@ impl HostState {
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // A closed peer can surface as an ICMP reset on a UDP
+                    // socket; it says nothing about the listening socket.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ) => {}
                     Err(error) => {
                         inner.warn(format!("host socket stopped: {error}"));
                         break;
@@ -1258,6 +1265,11 @@ impl ClientState {
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                        ) => {}
                     Err(error) => {
                         inner.warn(format!("client socket stopped: {error}"));
                         break;
