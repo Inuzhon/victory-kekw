@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "language": "lua",
+  "kind": "script",
+  "entry": "mod.lua"
+}

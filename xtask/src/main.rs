@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod mods;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,6 +18,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Build the game and its Palmhook-compatible Lua DLL for Play-Optimized.
+    Mods {
+        /// Install the original Palmhook hello sample in the active player's mod folder.
+        #[arg(long)]
+        hello: bool,
+    },
     /// Enforce the asset policy: the repository holds only small text files
     /// we wrote. Checks tracked and untracked-but-not-ignored files.
     Policy {
@@ -31,6 +38,7 @@ enum Cmd {
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
+        Cmd::Mods { hello } => mods::build(&root, hello),
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::InstallHooks => {
             let status = Command::new("git")

@@ -11,6 +11,8 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+tempfile.workspace = true
+victory-mods.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "inspector-menu",
+  "name": "Inspector Menu",
+  "version": "0.1.0",
+  "language": "lua",
+  "kind": "script",
+  "entry": "mod.lua"
+}

@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "id": "my-lua-mod",
+  "name": "My Lua mod",
+  "version": "0.1.0",
+  "language": "lua",
+  "kind": "script",
+  "entry": "mod.lua"
+}

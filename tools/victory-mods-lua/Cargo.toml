@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "victory-mods-lua"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Palmhook-compatible Lua companion for VIctory"
+
+[lib]
+name = "victory_mods_lua"
+crate-type = ["cdylib"]
+
+[dependencies]
+palmhook = { git = "https://github.com/ifBars/palmhook", rev = "36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37" }
+lua-host = { package = "palmhook-lua", git = "https://github.com/ifBars/palmhook", rev = "36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37" }
+palmhook-ui = { git = "https://github.com/ifBars/palmhook", rev = "36dc523d1f6cfae6d94fe9be61ae6f90f3e84a37" }
+mlua = { version = "=0.11.6", features = ["lua54", "vendored", "serialize"] }
+serde_json = "1"
+font8x8 = "0.3"
+
+[dev-dependencies]
+zip = { version = "4", default-features = false, features = ["deflate"] }
+
+# MSVC Lua uses C-unwind. Rust companion callbacks also contain Rust panics.
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
