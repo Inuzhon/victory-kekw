@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 use victory_net::{
-    BuildId, HostConfig, MovementSnapshot, PlayerId, start_host,
+    BuildId, HostConfig, MovementSnapshot, PlayerId, VehiclePose, start_host,
 };
 
 const DEFAULT_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -43,6 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "victory-net host on {:?} for {seconds} s, centre {centre:?}",
         host.local_addr()
     );
+    let vehicle_origin = [-2800.096, -6285.766, 3.656];
+    let vehicle_heading = 2.317;
+    let vehicle = host.bind_vehicle(3098136493, vehicle_origin, vehicle_heading);
+    println!("vehicle bind: {vehicle:?}");
     let start = Instant::now();
     let mut last_event = Instant::now();
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -65,6 +69,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             velocity,
             heading,
         })?;
+        if vehicle.is_some() {
+            host.publish_vehicle(VehiclePose {
+                position: vehicle_origin,
+                velocity: [0.0; 3],
+                heading: vehicle_heading,
+                time_ms: start.elapsed().as_millis() as u32,
+            });
+        }
         let mut events = Vec::new();
         host.drain_events(&mut events);
         for event in events {
