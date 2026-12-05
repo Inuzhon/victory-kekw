@@ -29,7 +29,8 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use victory_net::{
     BuildId, ClientConfig, HostConfig, LeaveReason, MovementSnapshot, MotionBuffer, MotionConfig,
-    NetEvent, PlayerId, PlayerInfo, Pose, SessionHandle, SessionId, start_client, start_host,
+    NetEvent, PlayerId, PlayerInfo, Pose, SessionHandle, SessionId, VehiclePose, VehicleSnapshot,
+    start_client, start_host,
 };
 
 const MOD_NAME: &str = "victory-coop-player";
@@ -489,6 +490,10 @@ struct MarkerMod {
     scene_blocked: bool,
     next_spawn: Instant,
     avatar_failure_logged: bool,
+    vehicle_bound: bool,
+    last_vehicle_publish: Instant,
+    last_vehicle_position: Option<([f32; 3], u32)>,
+    remote_vehicle: Option<VehicleSnapshot>,
     started: bool,
     disabled: Option<String>,
     last_publish: Instant,
@@ -511,6 +516,10 @@ impl MarkerMod {
             scene_blocked: false,
             next_spawn: Instant::now(),
             avatar_failure_logged: false,
+            vehicle_bound: false,
+            last_vehicle_publish: Instant::now(),
+            last_vehicle_position: None,
+            remote_vehicle: None,
             started: false,
             disabled: None,
             last_publish: Instant::now(),
@@ -1029,6 +1038,89 @@ impl MarkerMod {
         }
     }
 
+    fn publish_vehicle(&mut self, game: &mut NativeContext<'_>, host: &Host, tick: Tick) {
+        let Some(net) = &self.net else { return };
+        let Some(config) = &self.config else { return };
+        if !matches!(config.role, Role::Host) || !net.stats().connected {
+            return;
+        }
+        if self.last_vehicle_publish.elapsed() < PUBLISH_INTERVAL {
+            return;
+        }
+        self.last_vehicle_publish = Instant::now();
+        let Ok(ped) = game.player_ped_id() else { return };
+        if ped.is_none()
+            || !game
+                .entity_predicate(Native::IsPedInAnyVehicle, ped)
+                .unwrap_or(false)
+        {
+            self.vehicle_bound = false;
+            self.last_vehicle_position = None;
+            return;
+        }
+        let Ok(car) = game.get_vehicle_ped_is_using(ped) else { return };
+        if car.is_none() {
+            return;
+        }
+        let Ok(at) = game.get_entity_coords(car) else { return };
+        let heading = game.get_entity_heading(car).unwrap_or(0.0);
+        let position = [at.x, at.y, at.z];
+        let model = game.get_entity_model(car).map(|model| model.0).unwrap_or(0);
+        if !self.vehicle_bound {
+            match net.bind_vehicle(model, position, heading) {
+                Some(id) => {
+                    self.vehicle_bound = true;
+                    host.log_info(&format!(
+                        "{MOD_NAME}: host vehicle {id:?} bound to model {model:#010x} at {position:?}"
+                    ));
+                }
+                None => return,
+            }
+        }
+        let velocity = match self.last_vehicle_position {
+            Some((last, last_timer)) => {
+                let seconds = tick.game_timer.wrapping_sub(last_timer) as f32 / 1000.0;
+                if seconds > 0.001 {
+                    [
+                        (position[0] - last[0]) / seconds,
+                        (position[1] - last[1]) / seconds,
+                        (position[2] - last[2]) / seconds,
+                    ]
+                } else {
+                    [0.0; 3]
+                }
+            }
+            None => [0.0; 3],
+        };
+        net.publish_vehicle(VehiclePose {
+            position,
+            velocity,
+            heading,
+            time_ms: tick.game_timer,
+        });
+        self.last_vehicle_position = Some((position, tick.game_timer));
+    }
+
+    fn receive_vehicle(&mut self, host: &Host) {
+        let Some(net) = &self.net else { return };
+        let Some(config) = &self.config else { return };
+        if matches!(config.role, Role::Host) {
+            return;
+        }
+        if let Some(vehicle) = net.latest_vehicle()
+            && self.remote_vehicle != Some(vehicle)
+        {
+            host.log_info(&format!(
+                "{MOD_NAME}: vehicle model={:#010x} driver={} seats={:?} origin={:?}",
+                vehicle.model,
+                vehicle.driver.get(),
+                vehicle.seats.map(|seat| seat.map(|player| player.get())),
+                vehicle.origin
+            ));
+            self.remote_vehicle = Some(vehicle);
+        }
+    }
+
     fn log_stats(&mut self, host: &Host) {
         if self.last_log.elapsed() < Duration::from_secs(5) {
             return;
@@ -1053,6 +1145,14 @@ impl MarkerMod {
             stats.packets_sent,
             stats.rtt_ms
         ));
+        if let Some(vehicle) = self.remote_vehicle.or_else(|| net.latest_vehicle()) {
+            host.log_info(&format!(
+                "{MOD_NAME}: vehicle seen model={:#010x} driver={} seats={:?}",
+                vehicle.model,
+                vehicle.driver.get(),
+                vehicle.seats.map(|seat| seat.map(|player| player.get()))
+            ));
+        }
     }
 }
 
@@ -1067,6 +1167,8 @@ impl Mod for MarkerMod {
             self.last_publish = Instant::now();
             self.publish(game, tick);
         }
+        self.publish_vehicle(game, host, tick);
+        self.receive_vehicle(host);
         let frame = self.remote_frame(game, host);
         self.maintain_avatars(game, host, frame);
         self.draw(game, host, frame);
