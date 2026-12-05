@@ -348,8 +348,8 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
 /// them ([`HostHeap::texture_views_remade`]).
 static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// The first level with memory of the placed texture at `start` changed:
-/// its slots are made again at the next texture pass.
+/// The first visible mip or the aliased writer of the placed texture at
+/// `start` changed. Its slots are made again at the next texture pass.
 pub(crate) fn levels_changed(start: u64) {
     RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).push(start);
 }
@@ -7535,6 +7535,18 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// Resolve the same explicit RGB9E5 SRV for descriptor creation and for
+/// recording the source texture's read state.
+pub(crate) fn direct_rgb9e5(
+    view: &View,
+) -> Option<(crate::resource::Held, std::sync::Arc<crate::resource::HostTexture>)> {
+    let View::Shader(resource, Some(desc)) = view else { return None };
+    if crate::resource::pc_format(desc[0]) != DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32 {
+        return None;
+    }
+    crate::resource::direct_rgb9e5_alias(*resource as crate::object::This)
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -7588,6 +7600,13 @@ fn make_twinned(
                 // SAFETY: a slot of our heap and a live host structure.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
                 return Some(Some(kept));
+            }
+            if let Some((_source, copy)) = direct_rgb9e5(view) {
+                let desc = srv_desc(desc.as_ref()?);
+                // SAFETY: this live allocation explicitly declared RGB9E5
+                // as a castable format, and the slot belongs to our heap.
+                unsafe { device.CreateShaderResourceView(&copy.texture, Some(&desc), at) };
+                return Some(Some(copy.texture.clone()));
             }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;

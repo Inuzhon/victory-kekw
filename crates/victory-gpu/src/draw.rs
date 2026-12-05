@@ -8288,8 +8288,13 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
+            // a texture the host writes. Move the actual UAV allocation to
+            // the read state when the driver can sample its bits directly.
+            if let Some((source, _copy)) = crate::descriptor::host::direct_rgb9e5(view) {
+                crate::list::ensure_state(list, source.get(), SHADER_RESOURCE);
+                record_rgb9e5_read();
+                return;
+            }
             crate::texture::seed_pending(list, *resource as This);
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
@@ -8364,6 +8369,14 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             crate::copystat::stage("rd.uav", &mut mark);
         }
         _ => {}
+    }
+}
+
+fn record_rgb9e5_read() {
+    static READS: AtomicU64 = AtomicU64::new(0);
+    let reads = READS.fetch_add(1, Ordering::Relaxed) + 1;
+    if reads == 1 || reads.is_multiple_of(8192) {
+        tracing::info!(reads, "RGB9E5 aliases sampled without a copy");
     }
 }
 
