@@ -1525,10 +1525,22 @@ struct Hosted {
 /// bytes.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    crate::toggled!("VICTORY_HELD_LEVELS") && !crate::tiles::wanted()
+}
+
+/// Keep the viewed mip suffix of an ordinary copy even when tiled textures
+/// are enabled. A copy that actually has tiles must keep its original mip
+/// numbering. Based on foxhound 8e6b4c2 (GPL-3.0).
+#[cfg(windows)]
+pub(crate) fn held_per_texture() -> bool {
+    crate::toggled!("VICTORY_HELD_LEVELS")
+        && crate::tiles::wanted()
+        && crate::toggled!("VICTORY_HELD_PER_TEXTURE")
+}
+
+#[cfg(windows)]
+pub(crate) fn held_for(this: This) -> bool {
+    held_only() || held_per_texture() && host_tiled(this).is_none()
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1628,7 +1640,7 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    if this.is_null() || !(held_only() || held_per_texture()) {
         return;
     }
     let r = resource(this);
@@ -1682,7 +1694,7 @@ pub(crate) fn want_level(this: This, first: u32) {
 /// does this.
 #[cfg(windows)]
 pub(crate) fn small_when_full() -> bool {
-    crate::toggled!("VICTORY_SMALL_WHEN_FULL") && held_only()
+    crate::toggled!("VICTORY_SMALL_WHEN_FULL") && (held_only() || held_per_texture())
 }
 
 /// The most bytes of the console layout a host copy made for want of room
@@ -2305,7 +2317,11 @@ fn hosted_with(
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && crate::tiles::wanted()
+            && (!held_per_texture() || r.host.small.load(Relaxed) == 0)
+        {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -2328,10 +2344,14 @@ fn hosted_with(
                 texture = reserved;
             }
         }
-        // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // A tiled copy keeps the title's mip numbering. An ordinary copy
+        // can start at the first level used by any of its views.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if shape_fits
+            && r.host.placed.load(Relaxed)
+            && (held_only() || held_per_texture() && tiled.is_none())
+            && !is_aliased(this)
+        {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -8477,20 +8497,23 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn a_placed_texture_is_kept_from_the_level_viewed() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        if crate::host::host().is_none() || !held_only() {
+        if crate::host::host().is_none() || !(held_only() || held_per_texture()) {
             return;
         }
         // 256x256 BC7, nine levels, 4 KiB blocks.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = placed_bytes(&desc).unwrap();
-        let part = placed_bytes_from(&desc, 2).unwrap();
-        assert!(part * 8 < whole, "{part} of {whole}");
+        if held_only() {
+            let part = placed_bytes_from(&desc, 2).unwrap();
+            assert!(part * 8 < whole, "{part} of {whole}");
+        }
         assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let texture = texture_at(at as u64, &desc).unwrap();
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
+        assert!(copy.tiled.is_none());
         // SAFETY: a live texture.
         let d = unsafe { copy.texture.GetDesc() };
         assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (2, 64, 64, 7));

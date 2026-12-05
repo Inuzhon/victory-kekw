@@ -1316,7 +1316,7 @@ pub(crate) struct Digest(u128);
 /// Whether `list` has recorded [`upload_from`]'s upload of `resource`
 /// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_for(resource) { first } else { 0 };
     list.used(upload_key(resource, first))
 }
 
@@ -1333,7 +1333,6 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1344,6 +1343,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if host_written {
         return;
     }
+    // Choose the upload key after the driver has accepted or refused the
+    // tiled resource. Use that same host copy for staging and recording.
+    let (first, prepared) = if crate::resource::held_per_texture() {
+        let Some(copy) = crate::resource::host_copy(resource) else { return };
+        (if copy.tiled.is_none() { first } else { 0 }, Some(copy))
+    } else {
+        (if crate::resource::held_only() { first } else { 0 }, None)
+    };
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
     if !list.first_use(upload_key(resource, first)) {
@@ -1352,7 +1359,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
         return;
     }
-    let Some(copy) = crate::resource::host_copy(resource) else {
+    let Some(copy) = prepared.or_else(|| crate::resource::host_copy(resource)) else {
         return;
     };
     let texture = &copy.texture;
@@ -3287,9 +3294,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let on_demand = crate::resource::host_tiled(resource).is_some();
+    let on_demand = copy.tiled.is_some();
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
