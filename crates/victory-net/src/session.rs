@@ -8,6 +8,7 @@
 use crate::protocol::{Frame, Message, PlayerInfo, Rng, leave, reject, sanitize_name};
 use crate::reliability::{Inbox, Outbox, PushError};
 use crate::snapshot::{MovementSnapshot, SnapshotStore, SnapshotUpdate};
+use crate::vehicle::{VehicleId, VehiclePose, VehicleSnapshot};
 use crate::{
     BuildId, DEFAULT_PORT, MAX_PLAYERS, PlayerId, Rejoin, SessionId,
 };
@@ -194,6 +195,9 @@ struct Inner {
     wake: Condvar,
     counters: Counters,
     start: Instant,
+    host: AtomicBool,
+    vehicle: Mutex<Option<VehicleSnapshot>>,
+    vehicle_out: Mutex<Option<VehicleSnapshot>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -214,6 +218,9 @@ impl Inner {
             wake: Condvar::new(),
             counters: Counters::default(),
             start: Instant::now(),
+            host: AtomicBool::new(false),
+            vehicle: Mutex::new(None),
+            vehicle_out: Mutex::new(None),
         })
     }
 
@@ -242,6 +249,35 @@ impl Inner {
 
     fn take_outbound(&self) -> Option<MovementSnapshot> {
         lock(&self.outbound).take()
+    }
+
+    fn take_vehicle_out(&self) -> Option<VehicleSnapshot> {
+        lock(&self.vehicle_out).take()
+    }
+
+    fn assign_vehicle_passenger(&self, player: PlayerId) {
+        let mut vehicles = lock(&self.vehicle);
+        let Some(vehicle) = vehicles.as_mut() else {
+            return;
+        };
+        if vehicle.driver == player {
+            return;
+        }
+        if let Some(seat) = vehicle.seats.iter_mut().find(|seat| seat.is_none()) {
+            *seat = Some(player);
+        }
+    }
+
+    fn remove_vehicle_player(&self, player: PlayerId) {
+        let mut vehicles = lock(&self.vehicle);
+        let Some(vehicle) = vehicles.as_mut() else {
+            return;
+        };
+        for seat in &mut vehicle.seats {
+            if *seat == Some(player) {
+                *seat = None;
+            }
+        }
     }
 
     fn publish(&self, mut snapshot: MovementSnapshot) -> Result<(), SnapshotError> {
@@ -321,6 +357,64 @@ impl SessionHandle {
     /// The transport's monotonic milliseconds, matching `received_ms`.
     pub fn now_ms(&self) -> u64 {
         self.inner.now_ms()
+    }
+
+    /// Host only: create the one shared vehicle from the saved car's model and
+    /// origin. The first free passenger seat is assigned when a peer joins.
+    pub fn bind_vehicle(
+        &self,
+        model: u32,
+        origin: [f32; 3],
+        heading: f32,
+    ) -> Option<VehicleId> {
+        if !self.inner.host.load(Ordering::Acquire) || model == 0 {
+            return None;
+        }
+        let player = PlayerId(self.inner.counters.player.load(Ordering::Acquire));
+        if player.is_none() {
+            return None;
+        }
+        let mut vehicle = lock(&self.inner.vehicle);
+        if let Some(current) = *vehicle {
+            return Some(current.id);
+        }
+        let id = VehicleId(1);
+        *vehicle = Some(VehicleSnapshot {
+            id,
+            model,
+            generation: 1,
+            driver: player,
+            seats: [None; 4],
+            origin,
+            origin_heading: heading,
+            pose: VehiclePose {
+                position: origin,
+                velocity: [0.0; 3],
+                heading,
+                time_ms: 0,
+            },
+        });
+        Some(id)
+    }
+
+    /// Host only: publish the driver's current vehicle pose.
+    pub fn publish_vehicle(&self, pose: VehiclePose) {
+        if !self.inner.host.load(Ordering::Acquire) {
+            return;
+        }
+        let mut vehicle = lock(&self.inner.vehicle);
+        let Some(current) = vehicle.as_mut() else {
+            return;
+        };
+        current.pose = pose;
+        current.pose.time_ms = pose.time_ms;
+        *lock(&self.inner.vehicle_out) = Some(*current);
+        self.inner.wake.notify_one();
+    }
+
+    /// The newest vehicle the host published or the client received.
+    pub fn latest_vehicle(&self) -> Option<VehicleSnapshot> {
+        *lock(&self.inner.vehicle)
     }
 
     pub fn stats(&self) -> NetStats {
@@ -423,6 +517,7 @@ pub fn start_host(config: HostConfig) -> io::Result<SessionHandle> {
     socket.set_nonblocking(true)?;
     let local = socket.local_addr()?;
     let inner = Inner::new();
+    inner.host.store(true, Ordering::Release);
     *lock(&inner.local_addr) = Some(local);
     let session = new_session_id();
     inner.session.store(session.0, Ordering::Release);
@@ -557,6 +652,9 @@ impl HostState {
             if let Some(snapshot) = inner.take_outbound() {
                 self.send_local(&inner, snapshot);
             }
+            if let Some(vehicle) = inner.take_vehicle_out() {
+                self.send_vehicle(&inner, vehicle);
+            }
             self.service(&inner, now);
             inner.wait(Duration::from_millis(2));
         }
@@ -674,6 +772,7 @@ impl HostState {
             | Message::Join { .. }
             | Message::Leave { .. }
             | Message::Pong { .. }
+            | Message::Vehicle { .. }
             | Message::Hello { .. } => {}
         }
     }
@@ -790,6 +889,7 @@ impl HostState {
             },
         );
         self.by_addr.insert(addr, id);
+        inner.assign_vehicle_passenger(id);
         inner.emit(NetEvent::PeerJoined {
             player: id,
             name: name.clone(),
@@ -820,6 +920,7 @@ impl HostState {
             peer.outbox.reset();
         }
         self.by_addr.insert(addr, id);
+        inner.assign_vehicle_passenger(id);
         inner.emit(NetEvent::PeerJoined {
             player: id,
             name: name.clone(),
@@ -967,6 +1068,32 @@ impl HostState {
         }
     }
 
+    fn send_vehicle(&mut self, inner: &Arc<Inner>, vehicle: VehicleSnapshot) {
+        let frame = Frame {
+            generation: self.session,
+            sender: PlayerId::NONE,
+            seq: 0,
+            message: Message::Vehicle {
+                vehicle: vehicle.id.0,
+                model: vehicle.model,
+                generation: vehicle.generation,
+                driver: vehicle.driver,
+                seats: vehicle.seats,
+                origin: vehicle.origin,
+                origin_heading: vehicle.origin_heading,
+                position: vehicle.pose.position,
+                velocity: vehicle.pose.velocity,
+                heading: vehicle.pose.heading,
+                time_ms: vehicle.pose.time_ms,
+            },
+        };
+        for peer in self.players.values() {
+            if peer.connected {
+                self.send(inner, peer.addr, &frame);
+            }
+        }
+    }
+
     fn send_local(
         &mut self,
         inner: &Arc<Inner>,
@@ -1068,6 +1195,7 @@ impl HostState {
         }
         peer.connected = false;
         peer.disconnected_at = Some(now);
+        inner.remove_vehicle_player(player);
         lock(&inner.store).remove(player);
         let targets: Vec<PlayerId> = self
             .players
@@ -1586,6 +1714,38 @@ impl ClientState {
                     };
                 }
             }
+            Message::Vehicle {
+                vehicle,
+                model,
+                generation,
+                driver,
+                seats,
+                origin,
+                origin_heading,
+                position,
+                velocity,
+                heading,
+                time_ms,
+            } => {
+                if frame.generation != self.session || !frame.sender.is_none() {
+                    return;
+                }
+                *lock(&inner.vehicle) = Some(VehicleSnapshot {
+                    id: VehicleId(*vehicle),
+                    model: *model,
+                    generation: *generation,
+                    driver: *driver,
+                    seats: *seats,
+                    origin: *origin,
+                    origin_heading: *origin_heading,
+                    pose: VehiclePose {
+                        position: *position,
+                        velocity: *velocity,
+                        heading: *heading,
+                        time_ms: *time_ms,
+                    },
+                });
+            }
             Message::Hello { .. } | Message::Ack { .. } => {}
         }
     }
@@ -1946,6 +2106,65 @@ mod tests {
             heading: 0.0,
         };
         assert_eq!(host.publish(bad), Err(SnapshotError::Position(0)));
+    }
+
+    #[test]
+    fn a_host_vehicle_reaches_the_client_with_its_seat() {
+        let host = start_host(
+            HostConfig::new(build())
+                .local_player("host")
+                .with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        )
+        .unwrap();
+        let vehicle = host
+            .bind_vehicle(3098136493, [10.0, 20.0, 3.0], 45.0)
+            .expect("the host did not bind a vehicle");
+        assert_eq!(vehicle.0, 1);
+        let client = start_client(ClientConfig::new(
+            host.local_addr().unwrap(),
+            build(),
+            "guest",
+        ))
+        .unwrap();
+        let mut events = Vec::new();
+        wait_for(
+            &client,
+            &mut events,
+            |event| matches!(event, NetEvent::Connected { .. }),
+            Duration::from_secs(2),
+        );
+        let seat = host.latest_vehicle().expect("vehicle disappeared");
+        assert_eq!(seat.driver, PlayerId(1));
+        assert_eq!(seat.seats[0], Some(PlayerId(2)));
+        host.publish_vehicle(VehiclePose {
+            position: [11.0, 20.0, 3.0],
+            velocity: [1.0, 0.0, 0.0],
+            heading: 45.0,
+            time_ms: 500,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(received) = client.latest_vehicle() {
+                assert_eq!(received.model, 3098136493);
+                assert_eq!(received.driver, PlayerId(1));
+                assert_eq!(received.seats[0], Some(PlayerId(2)));
+                assert!((received.pose.position[0] - 11.0).abs() < 0.01);
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the vehicle never reached the client");
+    }
+
+    #[test]
+    fn a_client_cannot_create_the_host_vehicle() {
+        let client = start_client(ClientConfig::new(
+            "127.0.0.1:1".parse().unwrap(),
+            build(),
+            "guest",
+        ))
+        .unwrap();
+        assert!(client.bind_vehicle(1, [0.0; 3], 0.0).is_none());
     }
 
     #[test]
