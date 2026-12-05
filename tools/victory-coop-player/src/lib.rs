@@ -23,7 +23,7 @@
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use palmhook::companion::{Host, Mod, Picture, Tick, abi};
 use palmhook::hashes::characters;
-use palmhook::{EntityRef, Native, NativeContext, NativeError, PersistentCharacterId, Vector3, WorldPosition};
+use palmhook::{EntityRef, ModelHash, Native, NativeContext, NativeError, PersistentCharacterId, Vector3, WorldPosition};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -439,6 +439,7 @@ struct Config {
     build: BuildId,
     debug: bool,
     avatars: Vec<u32>,
+    auto_seat: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +477,7 @@ impl Config {
                 .map(|text| text.split(',').filter_map(|part| parse_hash(part.trim())).collect::<Vec<_>>())
                 .filter(|list| !list.is_empty())
                 .unwrap_or_else(|| DEFAULT_AVATARS.to_vec()),
+            auto_seat: std::env::var("VI_COOP_AUTO_SEAT").is_ok_and(|value| value == "1"),
         })
     }
 }
@@ -502,6 +504,7 @@ struct MarkerMod {
     last_position: Option<([f32; 3], u32)>,
     last_signature: String,
     last_log: Instant,
+    last_vehicle_log: Instant,
 }
 
 impl MarkerMod {
@@ -528,6 +531,7 @@ impl MarkerMod {
             last_position: None,
             last_signature: String::new(),
             last_log: Instant::now(),
+            last_vehicle_log: Instant::now(),
         }
     }
 
@@ -1112,17 +1116,18 @@ impl MarkerMod {
         if matches!(config.role, Role::Host) {
             return;
         }
-        if let Some(vehicle) = net.latest_vehicle()
-            && self.remote_vehicle != Some(vehicle)
-        {
-            host.log_info(&format!(
-                "{MOD_NAME}: vehicle model={:#010x} driver={} seats={:?} origin={:?}",
-                vehicle.model,
-                vehicle.driver.get(),
-                vehicle.seats.map(|seat| seat.map(|player| player.get())),
-                vehicle.origin
-            ));
+        if let Some(vehicle) = net.latest_vehicle() {
             self.remote_vehicle = Some(vehicle);
+            if self.last_vehicle_log.elapsed() >= Duration::from_secs(2) {
+                self.last_vehicle_log = Instant::now();
+                host.log_info(&format!(
+                    "{MOD_NAME}: vehicle model={:#010x} driver={} seats={:?} origin={:?}",
+                    vehicle.model,
+                    vehicle.driver.get(),
+                    vehicle.seats.map(|seat| seat.map(|player| player.get())),
+                    vehicle.origin
+                ));
+            }
         }
     }
 
@@ -1135,11 +1140,41 @@ impl MarkerMod {
         if local.is_none() {
             return;
         }
-        let Ok(ped) = game.player_ped_id() else { return };
+        let Ok(mut ped) = game.player_ped_id() else { return };
         if ped.is_none() {
             return;
         }
-        let Ok(car) = game.get_vehicle_ped_is_using(ped) else { return };
+        let mut car = game
+            .get_vehicle_ped_is_using(ped)
+            .unwrap_or(EntityRef::NONE);
+        if car.is_none()
+            && self
+                .config
+                .as_ref()
+                .is_some_and(|config| config.auto_seat)
+        {
+            let origin = Vector3 {
+                x: vehicle.origin[0],
+                y: vehicle.origin[1],
+                z: vehicle.origin[2],
+            };
+            let found = game
+                .get_closest_vehicle(origin, 10.0, ModelHash(vehicle.model), 70)
+                .ok()
+                .filter(|found| {
+                    !found.is_none() && game.does_entity_exist(*found).unwrap_or(false)
+                });
+            if let Some(found) = found
+                && game.set_ped_into_vehicle(ped, found, 0).is_ok()
+            {
+                car = found;
+                ped = game.player_ped_id().unwrap_or(ped);
+                host.log_info(&format!(
+                    "{MOD_NAME}: auto-seated local player in vehicle {} seat 0",
+                    found.host_token()
+                ));
+            }
+        }
         if car.is_none() || !game.does_entity_exist(car).unwrap_or(false) {
             return;
         }
@@ -1154,10 +1189,10 @@ impl MarkerMod {
         let driver = game
             .get_ped_in_vehicle_seat(car, -1)
             .unwrap_or(EntityRef::NONE);
-        let seat = if driver == ped {
-            vehicle
-                .free_passenger()
-                .map_or(0, |seat| seat.0 as i32)
+        let seat = if driver == ped || !driver.is_none() {
+            (1..=3)
+                .find(|seat| game.is_vehicle_seat_free(car, *seat).unwrap_or(false))
+                .unwrap_or(0)
         } else {
             -1
         };
