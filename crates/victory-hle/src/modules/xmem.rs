@@ -5539,8 +5539,27 @@ mod tests {
     /// never meets its gap.
     #[test]
     fn a_read_by_range_waits_only_for_a_remapping_that_meets_it() {
+        // Other tests can take a process-wide remapping lock. Use a child
+        // so only the two ranges below participate in the experiment.
+        const CHILD: &str = "VICTORY_TEST_XMEM_RANGE_LOCK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::xmem::tests::a_read_by_range_waits_only_for_a_remapping_that_meets_it"])
+                .env(CHILD, "1")
+                .env("VICTORY_RANGE_LOCK", "1")
+                .env("VICTORY_REMAP_SAME", "0")
+                .output()
+                .expect("run the range-lock test in a child process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        victory_gpu::set_range_lock(true);
         let mut pages = [0usize; 6];
         let mut n = 6;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
