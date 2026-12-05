@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn a_racing_store_is_observed_by_one_of_the_two_resets() {
+    fn a_racing_store_is_reported_across_two_resets() {
         let memory = Watched::new(3 * PAGE);
         let first = memory.0 / PAGE;
         let addresses = [
@@ -249,6 +249,8 @@ mod tests {
             memory.commit(2 * PAGE + KERNEL_PAGE),
         ];
         let pieces = [(first, first + 1), (first + 2, first + 3)];
+        // Clear any pages reported by the initial commit before the stores.
+        assert_eq!(Batch::collect(&pieces, kernel_written).coverage, pieces);
         for byte in 1..=16 {
             let ready = std::sync::Barrier::new(3);
             let mut seen = std::thread::scope(|scope| {
@@ -265,6 +267,9 @@ mod tests {
             });
             seen.extend(Batch::collect(&pieces, kernel_written).writes);
             seen.sort_unstable();
+            // Windows can report the same page in both resets. The union
+            // must still contain every expected page and its exact mask.
+            seen.dedup();
             assert_eq!(seen, [(first, 1 << 5), (first + 2, 2)]);
         }
     }
