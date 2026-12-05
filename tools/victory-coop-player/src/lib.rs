@@ -398,6 +398,8 @@ struct Avatar {
     place: [f32; 3],
     heading: f32,
     spawn_at: Instant,
+    seated: Option<(EntityRef, i32)>,
+    seat_attempt: Option<Instant>,
 }
 
 /// A short phrase for the eight sectors around the local player.
@@ -759,6 +761,7 @@ impl MarkerMod {
         for (player, ped) in ready {
             if let Some(avatar) = self.avatars.get_mut(&player) {
                 avatar.ped = ped;
+                avatar.seated = None;
                 let _ = game.set_entity_coords_no_offset(
                     ped,
                     Vector3 {
@@ -923,6 +926,8 @@ impl MarkerMod {
                             place,
                             heading,
                             spawn_at: Instant::now(),
+                            seated: None,
+                            seat_attempt: None,
                         },
                     );
                     host.log_info(&format!(
@@ -1121,6 +1126,83 @@ impl MarkerMod {
         }
     }
 
+    fn seat_remote_avatar(&mut self, game: &mut NativeContext<'_>, host: &Host) {
+        let Some(vehicle) = self.remote_vehicle else {
+            return;
+        };
+        let Some(net) = &self.net else { return };
+        let local = net.player();
+        if local.is_none() {
+            return;
+        }
+        let Ok(ped) = game.player_ped_id() else { return };
+        if ped.is_none() {
+            return;
+        }
+        let Ok(car) = game.get_vehicle_ped_is_using(ped) else { return };
+        if car.is_none() || !game.does_entity_exist(car).unwrap_or(false) {
+            return;
+        }
+        let model = game.get_entity_model(car).map(|model| model.0).unwrap_or(0);
+        if model != vehicle.model {
+            return;
+        }
+        let Ok(at) = game.get_entity_coords(car) else { return };
+        if distance([at.x, at.y, at.z], vehicle.origin) > 10.0 {
+            return;
+        }
+        let driver = game
+            .get_ped_in_vehicle_seat(car, -1)
+            .unwrap_or(EntityRef::NONE);
+        let seat = if driver == ped {
+            vehicle
+                .free_passenger()
+                .map_or(0, |seat| seat.0 as i32)
+        } else {
+            -1
+        };
+        let debug = self.debug();
+        for avatar in self.avatars.values_mut() {
+            if avatar.ped.is_none() || avatar.player == local {
+                continue;
+            }
+            if avatar.seated == Some((car, seat)) {
+                continue;
+            }
+            if avatar
+                .seat_attempt
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+            {
+                continue;
+            }
+            avatar.seat_attempt = Some(Instant::now());
+            let occupied = game
+                .get_ped_in_vehicle_seat(car, seat)
+                .unwrap_or(EntityRef::NONE);
+            if !occupied.is_none() && occupied != avatar.ped {
+                continue;
+            }
+            match game.set_ped_into_vehicle(avatar.ped, car, seat) {
+                Ok(()) => {
+                    avatar.seated = Some((car, seat));
+                    host.log_info(&format!(
+                        "{MOD_NAME}: avatar {} seated in vehicle {} seat {seat}",
+                        avatar.player.get(),
+                        car.host_token()
+                    ));
+                }
+                Err(error) => {
+                    if debug {
+                        host.log_info(&format!(
+                            "{MOD_NAME}: seating avatar {} failed: {error}",
+                            avatar.player.get()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn log_stats(&mut self, host: &Host) {
         if self.last_log.elapsed() < Duration::from_secs(5) {
             return;
@@ -1171,6 +1253,7 @@ impl Mod for MarkerMod {
         self.receive_vehicle(host);
         let frame = self.remote_frame(game, host);
         self.maintain_avatars(game, host, frame);
+        self.seat_remote_avatar(game, host);
         self.draw(game, host, frame);
         self.log_stats(host);
     }
