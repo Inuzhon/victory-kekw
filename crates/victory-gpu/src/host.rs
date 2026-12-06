@@ -16598,6 +16598,7 @@ impl Meter {
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
                 let video = host().and_then(|h| h.video_memory());
+                crate::shadow::log_heap_feed();
                 static MEMORY_LOG: OnceLock<bool> = OnceLock::new();
                 if *MEMORY_LOG.get_or_init(|| std::env::var_os("VICTORY_GPU_MEMORY_LOG").is_some_and(|v| v == "1"))
                     && let Some([budget, local, _, shared]) = video
@@ -16613,7 +16614,6 @@ impl Meter {
                         "GPU memory"
                     );
                     crate::shadow::log_take_blocks();
-                    crate::shadow::log_heap_feed();
                     crate::shadow::log_tiled_memory();
                 }
                 // What the queue's room test (`crate::resource::room`) weighs.

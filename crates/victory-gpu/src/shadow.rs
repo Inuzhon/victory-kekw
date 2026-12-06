@@ -135,6 +135,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// One device-local copy of the title's 32-bit graphics heap.
+    heap_feed: bool,
     /// A diagnosed skinning output keeps WC copy-back even above the size
     /// cutoff. Independent of changed-word uploads and the memory classes.
     #[cfg(feature = "diagnostics")]
@@ -1313,7 +1315,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().map.values().filter_map(|e| e.shadow.clone()).collect();
+    let mut all: Vec<Arc<Shadow>> = buffers_read().copies().cloned().collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -4449,6 +4451,16 @@ pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
     all.get(i).is_some_and(|&(a, _)| a < end)
 }
 
+fn wholly_gpu_readonly(from: usize, to: usize) -> bool {
+    let (from, to) = (from as u64, to as u64);
+    if to > GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) || from < GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, end)| end <= from);
+    all.get(i).is_some_and(|&(start, end)| start <= from && to <= end)
+}
+
 /// Subtracts GPU-read-only regions from `[start, start + len)`.
 /// Returns `None` when nothing overlaps (fast path, zero allocation), or
 /// `Some(remaining)` with the GPU-writable sub-ranges inside `[start, end)`.
@@ -4673,6 +4685,19 @@ fn send_changed() -> bool {
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Bytes compared, bytes queued, and changed runs for the shared graphics heap.
+static HEAP_FEED_SEND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn log_heap_feed() {
+    let scanned = HEAP_FEED_SEND[0].swap(0, Ordering::Relaxed);
+    if scanned == 0 {
+        return;
+    }
+    let queued = HEAP_FEED_SEND[1].swap(0, Ordering::Relaxed);
+    let ranges = HEAP_FEED_SEND[2].swap(0, Ordering::Relaxed);
+    tracing::info!(scanned_bytes = scanned, changed_bytes = queued, ranges, "graphics heap feed: differential uploads");
+}
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
@@ -5795,7 +5820,7 @@ fn same_bytes() {
                 copies.push(s.clone());
             }
         };
-        BUFFERS.read().unwrap_or_else(|e| e.into_inner()).map.values().filter_map(|e| e.shadow.as_ref()).for_each(&mut take);
+        buffers_read().copies().for_each(&mut take);
         LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().for_each(&mut take);
         EXACT.map.read().unwrap_or_else(|e| e.into_inner()).values().for_each(|(s, _)| take(s));
     }
@@ -5920,6 +5945,17 @@ impl Shadow {
     /// Bytes from a title address to the buffer's end.
     pub(crate) fn left(&self, address: u64) -> u64 {
         (self.start + self.len).saturating_sub(address)
+    }
+
+    /// Bounds an unsized view by its title buffer, even when it shares backing.
+    pub(crate) fn root_left(&self, address: u64) -> u64 {
+        let end = self.start + self.len;
+        let end = if self.heap_feed {
+            extent(address).map_or(end, |(at, len)| end.min(at + len))
+        } else {
+            end
+        };
+        end.saturating_sub(address)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -6071,6 +6107,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            heap_feed: false,
             #[cfg(feature = "diagnostics")]
             skin_writeback: Default::default(),
             wc: AtomicU8::new(0),
@@ -6082,6 +6119,33 @@ impl Shadow {
             before_me: Mutex::default(),
             taken_over: Default::default(),
         }
+    }
+
+    fn graphics_copy(start: u64, len: u64) -> Option<Arc<Shadow>> {
+        let buffer = card_room_for(len)?;
+        let Some((staging, data)) = CardCpu::allocate(len) else {
+            CARD_BYTES[0].fetch_sub(len, Ordering::Relaxed);
+            return None;
+        };
+        crate::host::name(&buffer, || "shared title graphics heap".into());
+        // SAFETY: this is a live D3D12 buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut copy = Self::new(buffer, data, gpu, start, len);
+        copy.heap_feed = true;
+        copy.card = Some(Card {
+            staging,
+            before: std::sync::OnceLock::new(),
+            before_lock: Mutex::new(()),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: len,
+            counted: Some(&CARD_BYTES[0]),
+        });
+        let copy = Arc::new(copy);
+        carded(&copy);
+        Some(copy)
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -7699,7 +7763,7 @@ impl Shadow {
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]). `all` compares
-    /// every block of a known copy in the same way ([`take_blocks`]).
+    /// every block of a known copy in the same way ([`take_blocks`], graphics heap feed).
     fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -7768,6 +7832,11 @@ impl Shadow {
         if echo_diff != 0 {
             counts[1].fetch_add(echo_diff, Ordering::Relaxed);
         }
+        if self.heap_feed && all {
+            HEAP_FEED_SEND[1].fetch_add(echo_diff, Ordering::Relaxed);
+            HEAP_FEED_SEND[2].fetch_add(dirty_runs.len() as u64, Ordering::Relaxed);
+            HEAP_FEED_SEND[0].fetch_add(echo_same + echo_diff, Ordering::Release);
+        }
         if !dirty_runs.is_empty() {
             if all {
                 TAKE_BLOCKS[2].fetch_add(dirty_runs.len() as u64, Ordering::Relaxed);
@@ -7784,6 +7853,14 @@ impl Shadow {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // The heap's CPU-owned ranges hold many interleaved writes. Compare
+        // 4 KiB blocks so sparse dwords do not produce millions of tiny sends.
+        // GPU-writable ranges keep the regular refresh once shaders can write.
+        if self.heap_feed && known && !crate::host::upcheck::on()
+            && (self.blocks_match_card() || wholly_gpu_readonly(from, to))
+        {
+            return self.take_landed(from, to, true);
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && !crate::host::upcheck::on() {
@@ -8794,11 +8871,23 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
+/// A split XMem reservation for the title's 32-bit graphics heap, and the
+/// device-local copy of the largest registered buffer inside it. Smaller
+/// buffers share this copy at their original offsets. Inspired by LARP's
+/// `heap_buffer` and `fed_for` (gamingwithhomie/larp cf5e530, GPL-3.0-or-later).
+struct GraphicsHeap {
+    start: u64,
+    end: u64,
+    attempted: bool,
+    shadow: Option<Arc<Shadow>>,
+}
+
 struct Buffers {
     map: BTreeMap<(u64, usize), Entry>,
     /// Live registration count per buffer size, keeping `max_size()` exact
     /// in O(log n) across inserts, in-place replacements, and removals.
     sizes: BTreeMap<u64, usize>,
+    graphics: Option<GraphicsHeap>,
 }
 
 impl Buffers {
@@ -8806,7 +8895,57 @@ impl Buffers {
         Self {
             map: BTreeMap::new(),
             sizes: BTreeMap::new(),
+            graphics: None,
         }
+    }
+
+    fn shared_graphics(&self) -> Option<&Arc<Shadow>> {
+        self.graphics.as_ref()?.shadow.as_ref()
+    }
+
+    fn copy<'a>(&'a self, start: u64, entry: &'a Entry) -> Option<&'a Arc<Shadow>> {
+        entry.shadow.as_ref().or_else(|| {
+            self.shared_graphics().filter(|s| s.start <= start && entry.end <= s.start + s.len)
+        })
+    }
+
+    fn copies(&self) -> impl Iterator<Item = &Arc<Shadow>> {
+        self.map.values().filter_map(|entry| entry.shadow.as_ref()).chain(self.shared_graphics())
+    }
+
+    fn graphics_buffer(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        let layout = self.graphics.as_ref()?;
+        if layout.attempted || start < layout.start || end > layout.end {
+            return None;
+        }
+        self.map.range((layout.start, 0)..=(start, usize::MAX))
+            .filter_map(|(&(at, _), entry)| {
+                let len = entry.end - at;
+                (end <= entry.end && entry.end <= layout.end && len >= 16 << 20
+                    && at.is_multiple_of(PAGE as u64) && len.is_multiple_of(PAGE as u64))
+                    .then_some((at, len))
+            })
+            .max_by_key(|&(at, len)| (len, std::cmp::Reverse(at)))
+    }
+
+    fn make_shared_graphics(&mut self, start: u64, end: u64) -> Option<Arc<Shadow>> {
+        let (at, len) = self.graphics_buffer(start, end)?;
+        self.graphics.as_mut()?.attempted = true;
+        // A descriptor may still name an existing individual buffer. Make
+        // the choice before any overlapping registered copy is handed out.
+        if self.map.range((at.saturating_sub(self.max_size()), 0)..(at + len, 0))
+            .any(|(_, entry)| at < entry.end && entry.shadow.is_some())
+        {
+            tracing::warn!("graphics heap feed: an overlapping title buffer already has its own copy");
+            return None;
+        }
+        let Some(copy) = Shadow::graphics_copy(at, len) else {
+            tracing::warn!("graphics heap feed: device-local allocation unavailable; using ordinary copies");
+            return None;
+        };
+        tracing::info!(address = format_args!("{at:#x}"), bytes = len, "graphics heap feed: one device-local buffer");
+        self.graphics.as_mut()?.shadow = Some(copy.clone());
+        Some(copy)
     }
 
     fn max_size(&self) -> u64 {
@@ -8844,6 +8983,39 @@ impl Buffers {
                 entry.remove();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod graphics_heap_tests {
+    use super::*;
+
+    #[test]
+    fn registered_views_share_the_largest_graphics_buffer_at_their_offsets() {
+        const BASE: u64 = 0x3000_0000;
+        const SIZE: u64 = 32 << 20;
+        let mut buffers = Buffers::new();
+        buffers.graphics = Some(GraphicsHeap { start: BASE, end: BASE + SIZE, attempted: false, shadow: None });
+        buffers.insert(1, BASE, SIZE + PAGE as u64);
+        buffers.insert(2, BASE, SIZE);
+        let inner = BASE + 24 * PAGE as u64;
+        let end = inner + PAGE as u64;
+        buffers.insert(3, inner, end - inner);
+        assert_eq!(buffers.graphics_buffer(inner, end), Some((BASE, SIZE)));
+        assert_eq!(buffers.graphics_buffer(BASE + SIZE, BASE + SIZE + 1), None);
+
+        let shared = Shadow::unbacked(BASE, std::ptr::null_mut(), SIZE, false);
+        let layout = buffers.graphics.as_mut().unwrap();
+        layout.shadow = Some(shared.clone());
+        layout.attempted = true;
+        let (_, entry) = find_buffer(&buffers.map, buffers.max_size(), inner, end).unwrap();
+        let alias = buffers.copy(inner, entry).unwrap();
+        assert!(Arc::ptr_eq(alias, &shared));
+        assert_eq!(alias.offset(inner + 64), inner - BASE + 64);
+        assert!(buffers.copy(BASE, buffers.map.get(&(BASE, 1)).unwrap()).is_none());
+        assert_eq!(buffers.copies().count(), 1);
+        buffers.remove(3, inner);
+        assert!(Arc::ptr_eq(buffers.shared_graphics().unwrap(), &shared));
     }
 }
 
@@ -8948,6 +9120,44 @@ fn remember(address: u64, len: u64, changed: u64, shadow: Option<&Arc<Shadow>>) 
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn graphics_feed_on() -> bool {
+    crate::asked_for!("VICTORY_HEAP_FEED")
+}
+
+/// The title reserved the low-address graphics arena. No GPU allocation or
+/// reads of the reservation happen here, since the title still has to map it.
+pub fn title_graphics_reservation(start: usize, len: usize) {
+    if !graphics_feed_on() || !crate::host::own_sends() || !(16 << 20..=512 << 20).contains(&len) {
+        return;
+    }
+    let Some(end) = start.checked_add(len).filter(|&end| end <= 1 << 32) else { return };
+    let mut state = buffers();
+    if state.graphics.is_none() {
+        state.graphics = Some(GraphicsHeap { start: start as u64, end: end as u64, attempted: false, shadow: None });
+    }
+}
+
+/// Ends the graphics reservation's lifetime on a successful title release.
+/// Live lists can still hold its previous backing until their fence completes.
+pub fn title_graphics_release(start: usize, len: usize) {
+    if start >= 1 << 32 || !graphics_feed_on() {
+        return;
+    }
+    let retired = {
+        let mut state = buffers();
+        if !state.graphics.as_ref().is_some_and(|heap| {
+            let end = start.saturating_add(len.max(1)) as u64;
+            (start as u64) < heap.end && end > heap.start
+        }) {
+            return;
+        }
+        state.graphics.take().and_then(|heap| heap.shadow)
+    };
+    if let Some(copy) = retired {
+        crate::host::retire(copy);
+    }
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -9109,8 +9319,8 @@ fn take_longer() -> bool {
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let state = buffers_read();
-    let (_, entry) = find_buffer(&state.map, state.max_size(), address, end)?;
-    entry.shadow.clone()
+    let (&(start, _), entry) = find_buffer(&state.map, state.max_size(), address, end)?;
+    state.copy(start, entry).cloned()
 }
 
 /// All live host copies (title buffer shadows and loose windows) whose title
@@ -9130,6 +9340,11 @@ pub(crate) fn for_each_overlapping(address: u64, len: u64, mut f: impl FnMut(&Ar
     };
     {
         let state = buffers_read();
+        if let Some(shared) = state.shared_graphics()
+            && shared.start < end && address < shared.start + shared.len
+        {
+            f(shared);
+        }
         for (_, entry) in state.map.range((address, 0)..(end, 0)) {
             if let Some(shadow) = &entry.shadow {
                 f(shadow);
@@ -9277,14 +9492,15 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         let state = buffers_read();
         match find_buffer(&state.map, state.max_size(), address, end) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
+            Some((&(start, _), entry)) => {
+                if let Some(shadow) = state.copy(start, entry) {
+                    if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), Some(shadow));
+                        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), Some(shadow));
+                    }
+                    return BufferHit::Found(Some(shadow.clone()));
                 }
-                return BufferHit::Found(Some(shadow.clone()));
             }
-            Some(_) => {}
             None => {
                 if quick && quick_find_misses() {
                     // This only describes the registered buffers. Loose windows still
@@ -9296,9 +9512,16 @@ fn lookup_buffer(address: u64, len: u64) -> BufferHit {
         }
     }
     let mut state = buffers();
-    let Some((&key, _)) = find_buffer(&state.map, state.max_size(), address, end) else {
+    let Some((&key, hit)) = find_buffer(&state.map, state.max_size(), address, end) else {
         return BufferHit::Miss;
     };
+    if let Some(shadow) = state.copy(key.0, hit).cloned() {
+        return BufferHit::Found(Some(shadow));
+    }
+    let end = hit.end;
+    if let Some(shadow) = state.make_shared_graphics(key.0, end) {
+        return BufferHit::Found(Some(shadow));
+    }
     let Some(entry) = state.map.get_mut(&key) else {
         return BufferHit::Found(None);
     };
@@ -9645,7 +9868,7 @@ pub(crate) fn copy_kind(buffer: &ID3D12Resource) -> usize {
     if EXACT.map.read().unwrap_or_else(|e| e.into_inner()).values().any(|(s, _)| is(s)) {
         return 2;
     }
-    if buffers_read().map.values().any(|e| e.shadow.as_deref().is_some_and(is)) {
+    if buffers_read().copies().any(|copy| is(copy)) {
         return 3;
     }
     4
@@ -11415,9 +11638,8 @@ mod exact_tests {
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
     let mut all: Vec<(u64, u64, u64)> = buffers_read()
-        .map
-        .values()
-        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+        .copies()
+        .map(|s| (s.gpu, s.start, s.len))
         .collect();
     all.extend(
         LOOSE

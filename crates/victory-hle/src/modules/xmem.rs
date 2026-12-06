@@ -600,6 +600,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 && flags == (GRAPHICS | ADDRESS_32BIT) {
+            victory_gpu::title_graphics_reservation(at as usize, size);
+        }
         tracing::info!(at = format_args!("{:#x}", at as usize), size, "renderer port 1: a 32-bit graphics reservation of the title (its pages are arranged in address order when mapped)");
     }
     note_protection(asked, kind, flags, at as usize, size);
@@ -4039,6 +4042,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && kind == MEM_RELEASE {
+        victory_gpu::title_graphics_release(address as usize, size);
+    }
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)

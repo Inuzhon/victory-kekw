@@ -735,7 +735,7 @@ pub(crate) struct State {
     /// to it. Forgotten when the epoch moves (it moves at every title
     /// write the list records, and at more). The copies are held by
     /// `root_srv_slots`, so a key is not another copy's.
-    root_tails: std::collections::HashMap<usize, (u64, u64)>,
+    root_tails: std::collections::HashMap<(usize, u64), (u64, u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1819,12 +1819,12 @@ fn root_view_len(list: &HostList, address: u64, srv: bool) -> Option<(u64, Optio
     });
     let (shadow, len) = if srv {
         let shadow = crate::shadow::find(address, 1)?;
-        let len = shadow.left(address).min(limit);
+        let len = shadow.root_left(address).min(limit);
         (Some(shadow), len)
     } else {
         match crate::shadow::find_root_cbv(address)? {
             crate::shadow::RootCbv::Shadow(shadow) => {
-                let len = shadow.left(address).min(crate::shadow::ROOT_CBV_LEN);
+                let len = shadow.root_left(address).min(crate::shadow::ROOT_CBV_LEN);
                 (Some(shadow), len)
             }
             crate::shadow::RootCbv::Scratch(len) => (None, len),
@@ -3384,7 +3384,7 @@ impl State {
         };
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a).min(limit);
+            let len = s.root_left(a).min(limit);
             s.refresh(list, a, len);
             if writes {
                 s.shader_writes(list, a, len, pipeline);
@@ -3443,7 +3443,7 @@ impl State {
                 // not on 16 bytes got a null view at first: the
                 // builder's counters are at such addresses.)
                 let bias = offset & 15;
-                host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                host.raw_uav_at(index, &s.buffer, offset - bias, s.root_left(*a).min(limit) + bias);
                 ready(*a, s);
             } else {
                 host.null_raw_uav_at(index);
@@ -3518,9 +3518,9 @@ impl State {
                         // From the 16 bytes below; the shader adds the
                         // rest (`victory_shader::emit::USER_VIEW_BIAS`).
                         let bias = offset & 15;
-                        host.raw_at(index, &s.buffer, offset - bias, s.left(*a) + bias);
+                        host.raw_at(index, &s.buffer, offset - bias, s.root_left(*a) + bias);
                     } else if offset.is_multiple_of(16) {
-                        host.raw_at(index, &s.buffer, offset, s.left(*a));
+                        host.raw_at(index, &s.buffer, offset, s.root_left(*a));
                     } else {
                         // Raw views start on 16 bytes; one from the
                         // aligned start would shift every read.
@@ -3585,13 +3585,14 @@ impl State {
     /// `VICTORY_ROOT_TAILS` unset every one is asked in full, as before.
     fn refresh_tail(&mut self, list: &HostList, s: &std::sync::Arc<crate::shadow::Shadow>, address: u64) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let left = s.left(address);
+        let left = s.root_left(address);
         if !*ON.get_or_init(|| crate::switch::on("VICTORY_ROOT_TAILS")) {
             s.refresh(list, address, left);
             return;
         }
         let epoch = list.epoch();
-        let low = match self.root_tails.get(&(std::sync::Arc::as_ptr(s) as usize)) {
+        let key = (std::sync::Arc::as_ptr(s) as usize, address + left);
+        let low = match self.root_tails.get(&key) {
             Some(&(e, low)) if e == epoch => low,
             _ => u64::MAX,
         };
@@ -3602,7 +3603,7 @@ impl State {
         crate::copystat::add(crate::copystat::C::RootTailCovered, left - len);
         if len > 0 {
             s.refresh(list, address, len);
-            self.root_tails.insert(std::sync::Arc::as_ptr(s) as usize, (epoch, address));
+            self.root_tails.insert(key, (epoch, address));
         }
     }
 
@@ -5720,11 +5721,11 @@ impl State {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = if is_cbv {
                         match crate::shadow::find_root_cbv(*address) {
-                            Some(crate::shadow::RootCbv::Shadow(s)) => Some((s.gpu(*address), s.left(*address))),
+                            Some(crate::shadow::RootCbv::Shadow(s)) => Some((s.gpu(*address), s.root_left(*address))),
                             _ => None,
                         }
                     } else {
-                        crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.left(*address)))
+                        crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.root_left(*address)))
                     };
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }
