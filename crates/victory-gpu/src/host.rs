@@ -1359,8 +1359,8 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns the panel's GPU busy estimate and submit wait.
+fn card_clock_line(frames: f64, ms: f64) -> [f64; 2] {
     gaps::report();
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
@@ -1368,6 +1368,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    [ms - idle.min(ms), stood]
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -16150,25 +16151,27 @@ pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::at
 /// and 99th percentile and the longest interval between presents, and how
 /// many took over 50 and over 100 ms (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
-fn frame_times_line(intervals: &mut Vec<f32>) {
+fn frame_times_line(intervals: &mut Vec<f32>) -> Option<[f32; 3]> {
     if intervals.is_empty() {
-        return;
+        return None;
     }
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    let tail = [at(0.95), at(0.99), intervals[intervals.len() - 1]];
     tracing::info!(
         target: "victory_gpu::frame_times",
         "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
         intervals.len(),
         at(0.5),
-        at(0.95),
-        at(0.99),
-        intervals[intervals.len() - 1],
+        tail[0],
+        tail[1],
+        tail[2],
         over(50.0),
         over(100.0)
     );
     intervals.clear();
+    Some(tail)
 }
 
 struct Meter {
@@ -16300,13 +16303,8 @@ impl Meter {
         }
     }
 
-    /// Whether the next frame counted makes the frame-rate line.
-    fn line_due(&self) -> bool {
-        self.since.elapsed() >= std::time::Duration::from_secs(1)
-    }
-
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>) {
+    fn frame(&mut self, hwnd: HWND, first: i32, retry: Option<i32>, output: (u32, u32), panel: &mut panel::Panel) {
         crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -16372,10 +16370,12 @@ impl Meter {
         }
         self.seen_present = true;
         self.budget.observe(interval, first, retry);
-        if let (Some(dt), Some(samples)) = (interval, &mut self.samples) {
-            samples.push(dt.as_nanos());
+        if let Some(dt) = interval {
+            if let Some(samples) = &mut self.samples {
+                samples.push(dt.as_nanos());
+            }
+            self.intervals.push(dt.as_secs_f32() * 1000.0);
         }
-        self.intervals.push(elapsed_frame.as_secs_f32() * 1000.0);
         crate::hot::presented(elapsed_frame.as_secs_f32() * 1000.0);
         self.last = now;
         let elapsed = self.since.elapsed();
@@ -16385,7 +16385,7 @@ impl Meter {
         crate::run_trace::tracy_memory();
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
-        frame_times_line(&mut self.intervals);
+        let tail_ms = frame_times_line(&mut self.intervals);
         {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
             static LAST_PLACEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -16451,7 +16451,8 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
-        card_clock_line(frames, ms);
+        let [gpu_ms, wait_ms] = card_clock_line(frames, ms);
+        panel.refresh(panel::FrameStats { fps, ms, tail_ms, gpu_ms, wait_ms, draws, dropped, texture_ms }, output);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -17392,7 +17393,9 @@ impl Host {
             };
             #[cfg(test)]
             present_seen::read(&self.device, list, &back);
-            p.panel.draw(self, copy, &back, (width, height), format);
+            // (The panel's middle offset is for a notice drawn before it; the
+            // host's layering keeps the panel under the mods and notices.)
+            p.panel.draw(self, copy, &back, (width, height), format, None);
             modlayer::draw(&mut p.mods, self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
@@ -17515,10 +17518,10 @@ impl Host {
             crate::streamline::present_ends(presenting);
             crate::streamline::fsr::presented(&p.swap_chain, frame);
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
+            panel::check_flush_keys();
             p.advisor.frame();
             p.menu.frame();
-            p.meter.frame(p.hwnd, shown.0, retry);
+            p.meter.frame(p.hwnd, shown.0, retry, (width, height), &mut p.panel);
             showing.end();
             #[cfg(feature = "diagnostics")]
             let black = probe.is_some_and(|b| crate::capture::black(&b));

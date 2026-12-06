@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
 use super::font::{colours, glyph};
@@ -351,9 +351,9 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "",
         ],
         "VICTORY_PANEL" => [
-            "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
-            "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
-            "OFF WHILE YOU PLAY.",
+            "FRAME TIMES, CPU, GPU AND MEMORY, UPDATED ONCE A SECOND.",
+            "F3 SHOWS OR HIDES THE PANEL WHILE YOU PLAY.",
+            "",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -833,7 +833,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 9] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON];
+            const WATCHED: [u16; 10] = [VK_F1, VK_F3, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON];
             let ours = focused();
             let mut was = [false; WATCHED.len()];
             for (i, &vk) in WATCHED.iter().enumerate() {
@@ -849,7 +849,11 @@ fn watch_keys() {
                     let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
                     let is_mouse = vk == VK_LBUTTON || vk == VK_RBUTTON;
                     if down && !was[i] && (!is_mouse || open) {
-                        MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
+                        if vk == VK_F3 {
+                            super::panel::shown().fetch_xor(true, Ordering::Relaxed);
+                        } else {
+                            MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
+                        }
                     }
                     was[i] = down;
                 }

@@ -1,45 +1,35 @@
 //! The run's numbers on the picture, in every build (`VICTORY_PANEL=1`; off
 //! by default; F3 or the settings menu shows and hides it while our window
-//! has the focus; the time spent recording is counted in diagnostics builds
-//! only): white
-//! text on a black box in the upper left corner of what is shown, so that a
-//! screenshot carries them, with what it costs itself on the submitting
-//! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
-//! buffer, behind the title's picture: saved frames and the frame recorder
-//! see the title's own.
+//! has the focus). The panel takes the frame meter's existing one-second
+//! readings, and only while visible it samples CPU and memory. It paints a
+//! small text box once per reading, then copies that cached box onto each
+//! presented back buffer. Saved title frames and the frame recorder don't
+//! include it.
 
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F7, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, VK_F8};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
 
-/// How often the numbers change.
+/// How often the separate F2 advisor updates.
 const EVERY: Duration = Duration::from_millis(500);
 
 /// A character's dots, and with the space beside and below it.
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
 const RIM: u32 = 3;
-
-/// Graphs under the text (FPS, the game's CPU, its memory, the card's
-/// memory): each [`GRAPH`] dots high with [`GRAPH_GAP`] below, one sample a
-/// dot across the box, the newest on the right (two minutes at [`EVERY`]).
-const GRAPHS: u32 = 4;
-const GRAPH: u32 = 16;
-const GRAPH_GAP: u32 = 3;
-const HISTORY: usize = (COLUMNS * CELL.0) as usize;
+const LEFT_COLUMN: usize = 34;
+const RIGHT_START: usize = LEFT_COLUMN + 2;
+const COLUMNS: usize = 68;
+const LINES: usize = 9;
 
 /// The texts are put into one of these in turn: the card reads the others,
 /// at most half a second old.
@@ -56,39 +46,9 @@ pub(super) fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
-/// F3 was pressed since the last call, with one of our windows in front.
-fn pressed() -> bool {
-    static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
-}
-
-/// The F3 key, gathered on a thread of its own every 10 ms: a frame lasts
-/// 50 ms and more, and a short press would fall between two presents and
-/// never toggle the panel (the settings menu's keys run on one for the
-/// same reason).
-fn watch_f3() {
-    static WATCH: Once = Once::new();
-    WATCH.call_once(|| {
-        let _ = std::thread::Builder::new().name("panel keys".into()).spawn(|| loop {
-            std::thread::sleep(Duration::from_millis(10));
-            if pressed() {
-                shown().fetch_xor(true, Ordering::Relaxed);
-            }
-        });
-    });
-}
-
 /// F8 or F7 was pressed since the last call, with one of our windows in
 /// front: the flush it asks for (`crate::resource::ask_flush`).
-fn flush_pressed() -> Option<u8> {
+pub(super) fn check_flush_keys() {
     static DOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
     let mut asked = None;
     let keys = [
@@ -102,30 +62,30 @@ fn flush_pressed() -> Option<u8> {
             asked = Some(kind);
         }
     }
-    let kind = asked?;
+    let Some(kind) = asked else { return };
     let mut process = 0;
     // SAFETY: plain queries; room for the answer.
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    (process == std::process::id()).then_some(kind)
+    if process == std::process::id() {
+        crate::resource::ask_flush(kind);
+    }
 }
 
 /// A box's characters in a line, and lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Shape {
+struct Shape {
     columns: u32,
     lines: u32,
-    /// Graphs under the lines ([`GRAPHS`]).
-    graphs: u32,
 }
 
 /// The numbers panel's box.
-const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
+const PANEL: Shape = Shape { columns: COLUMNS as u32, lines: LINES as u32 };
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
     (
         (shape.columns * CELL.0 + 2 * RIM) * scale,
-        (shape.lines * CELL.1 + shape.graphs * (GRAPH + GRAPH_GAP) + 2 * RIM) * scale,
+        (shape.lines * CELL.1 + 2 * RIM) * scale,
     )
 }
 
@@ -135,15 +95,12 @@ fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
-/// Whether a dot of the picture of `lines` and `graphs` is white.
-fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
+/// Whether a dot of the picture of `lines` is white.
+fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
-    if let Some(below) = y.checked_sub(shape.lines * CELL.1) {
-        return graph_lit(graphs, shape, x, below);
-    }
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
+    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns || y / CELL.1 >= shape.lines {
         return false;
     }
     let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
@@ -152,39 +109,15 @@ fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> b
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
 }
 
-/// Whether a dot `below` the lines, `x` across, is white: a bar as high as
-/// the sample in its column (0 to 1 of the graph's scale), and a dotted line
-/// at the bottom of each graph.
-fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
-    let (i, within) = ((below / (GRAPH + GRAPH_GAP)) as usize, below % (GRAPH + GRAPH_GAP));
-    let width = shape.columns * CELL.0;
-    if i >= shape.graphs as usize || within >= GRAPH || x >= width {
-        return false;
-    }
-    if within == GRAPH - 1 {
-        return x.is_multiple_of(2);
-    }
-    let Some(samples) = graphs.get(i) else {
-        return false;
-    };
-    // The newest on the right.
-    let back = (width - 1 - x) as usize;
-    let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else {
-        return false;
-    };
-    let high = (value.clamp(0.0, 1.0) * (GRAPH - 1) as f32).round() as u32;
-    within + high >= GRAPH - 1
-}
-
 /// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
+            let colour = colours[usize::from(lit(lines, shape, x, y))];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -197,39 +130,24 @@ fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colo
     out
 }
 
-/// The counters read for it. They grow, and go back to 0 with the frame-rate
-/// line (right behind a look of ours).
+/// The counters the F2 advisor samples between frame meter reports.
+/// They grow, then go back to zero with the report.
 #[derive(Clone, Copy, Default)]
-struct Counters([u64; COUNTERS]);
-
-const COUNTERS: usize = 11;
+struct Counters([u64; 3]);
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        #[cfg(feature = "diagnostics")]
-        let recording = crate::copystat::peek(crate::copystat::C::RecordNs);
-        #[cfg(not(feature = "diagnostics"))]
-        let recording = 0;
-        let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        use super::CARD_CLOCK_US;
         Counters([
-            super::worked(),
-            get(&CARD_CLOCK_US[0]),
-            get(&CARD_CLOCK_US[1]),
-            get(&CARD_CLOCK_US[2]),
-            get(&PREPARING[3]),
-            get(&COPY_BACK[0]),
-            get(&COPY_BACK[1]),
-            get(&crate::shadow::CARD_STATS[0]),
+            CARD_CLOCK_US[0].load(Ordering::Relaxed),
+            CARD_CLOCK_US[2].load(Ordering::Relaxed),
             crate::draw::dropped_now(),
-            recording,
-            crate::draw::drawn(),
         ])
     }
 
     /// What came since `before`, per frame.
-    fn since(self, before: Counters, frames: f64) -> [f64; COUNTERS] {
-        let mut out = [0.0; COUNTERS];
+    fn since(self, before: Counters, frames: f64) -> [f64; 3] {
+        let mut out = [0.0; 3];
         for (i, out) in out.iter_mut().enumerate() {
             let (was, is) = (before.0[i], self.0[i]);
             *out = if is >= was { is - was } else { is } as f64 / frames;
@@ -290,38 +208,41 @@ fn cpu_percent(before: (u64, u64, u64), now: (u64, u64, u64), seconds: f64, core
     (game.clamp(0.0, 100.0), pc.clamp(0.0, 100.0))
 }
 
-/// What the panel says of the PC beside the run's counters.
-#[derive(Clone, Copy, Default)]
+/// A report the frame meter already computed for the log.
+pub(super) struct FrameStats {
+    pub(super) fps: f64,
+    pub(super) ms: f64,
+    pub(super) tail_ms: Option<[f32; 3]>,
+    pub(super) gpu_ms: f64,
+    pub(super) wait_ms: f64,
+    pub(super) draws: f64,
+    pub(super) dropped: f64,
+    pub(super) texture_ms: f64,
+}
+
 struct Pc {
-    cpu_game: f64,
-    cpu_pc: f64,
-    free: u64,
-    total: u64,
-    commit_left: u64,
+    cpu: Option<(f64, f64)>,
+    process: (u64, u64),
+    system: (u64, u64, u64),
+    /// Local and non-local DXGI budget and process usage, in bytes.
+    video: Option<[[u64; 2]; 2]>,
 }
 
-/// The lines of [`Pc`].
-fn pc_lines(pc: Pc) -> [String; 2] {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    [
-        format!("CPU GAME {:.0}%  PC {:.0}%", pc.cpu_game, pc.cpu_pc),
-        format!("FREE RAM {:.1}/{:.0} GB  COMMIT LEFT {:.1}", gb(pc.free), gb(pc.total), gb(pc.commit_left)),
-    ]
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
 }
 
-/// The line that names the graphs, top to bottom.
-const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
-
-/// Show the applied mode and, when the backend reports it, the last present count.
+/// The backend's latest present multiplier is instant, so multiplying it by
+/// the rendered FPS in the meter's window is an estimate.
 fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
         FramegenReading::Off => "FRAME GEN OFF".to_owned(),
-        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
+        FramegenReading::Dlss(None) => "DLSS FG WAITING FOR PRESENT".to_owned(),
         FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+            format!("DLSS FG {per}X  EST {:.1} FPS", fps * f64::from(per))
         }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
+        FramegenReading::Fsr => "FSR 3 FG TARGET 2X".to_owned(),
     }
 }
 
@@ -335,51 +256,73 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
     }
 }
 
-/// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
-/// longest frame's, `cost` what this takes of a frame, in microseconds,
-/// `output` the picture's size.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
-    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
-    let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
-    let fps = 1e3 / ms.max(0.001);
+fn ray_tracing() -> &'static str {
+    // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
+    // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
+    if crate::hwrt::active() {
+        "RT HARDWARE (DXR)"
+    } else if crate::asked_for!("VICTORY_BVH_BUILDER") {
+        "RT SOFTWARE"
+    } else {
+        "RT OFF"
+    }
+}
+
+fn text(frame: FrameStats, pc: Pc, output: (u32, u32)) -> [String; LINES] {
     let console = match crate::console::current() {
         crate::console::Console::SeriesS => "SERIES S",
         crate::console::Console::SeriesX => "SERIES X",
     };
     let dlss = crate::streamline::upscaled_lately();
-    let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
+    let (w, h) = output;
     let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
+        Some((_, [in_w, in_h], _, _)) => format!("SCENE {in_w}X{in_h} > {w}X{h}"),
+        None => format!("OUTPUT {w}X{h}"),
     };
-    // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
-    // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
-    let rays = if crate::hwrt::active() {
-        "RAY TRACING HARDWARE (DXR)"
-    } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
-        "RAY TRACING SOFTWARE"
-    } else {
-        "RAY TRACING OFF"
+    let tail = match frame.tail_ms {
+        Some([p95, p99, max]) => format!("P95 {p95:.0} P99 {p99:.0} MAX {max:.0} MS"),
+        None => "P95 - P99 - MAX -".to_owned(),
     };
-    let [cpu, free] = pc_lines(pc);
-    vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
-        format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
+    let cpu = match pc.cpu {
+        Some((game, system)) => format!("CPU GAME {game:.0}%  SYSTEM {system:.0}%"),
+        None => "CPU GAME -  SYSTEM -".to_owned(),
+    };
+    let video = |label: &str, group: usize| match pc.video {
+        Some(groups) => {
+            let [budget, used] = groups[group];
+            format!("{label} {:.2}/{:.2} GIB", gib(used), gib(budget))
+        }
+        None => format!("{label} -"),
+    };
+    let (resident, committed) = pc.process;
+    let (free, total, commit_left) = pc.system;
+    let left = [
+        format!("FPS {:.1}  FRAME {:.1} MS", frame.fps, frame.ms),
+        tail,
+        format!("GPU EST {:.1}  WAIT {:.1} MS", frame.gpu_ms, frame.wait_ms),
+        format!("DRAWS/F {:.0}  DROP/F {:.0}", frame.draws, frame.dropped),
+        format!("TEX PREP {:.1} MS/F", frame.texture_ms),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::framegen_reading()),
-        rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        generated(frame.fps, crate::streamline::framegen_reading()),
+        format!("{}  F3 HIDE", ray_tracing()),
+    ];
+    let right = [
+        format!("{console}  BUILD {}", env!("VICTORY_BUILD")),
         cpu,
-        free,
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-        LEGEND.to_owned(),
-    ]
+        video("VRAM", 0),
+        video("SHARED GPU", 1),
+        format!("GAME RAM {:.2} GIB", gib(resident)),
+        format!("GAME COMMIT {:.2} GIB", gib(committed)),
+        format!("SYSTEM RAM {:.1}/{:.1} GIB", gib(total.saturating_sub(free)), gib(total)),
+        format!("COMMIT LEFT {:.1} GIB", gib(commit_left)),
+        format!("PIPELINES IN FLIGHT {}", crate::pipeline::making()),
+    ];
+    const RIGHT_COLUMN: usize = COLUMNS - RIGHT_START;
+    std::array::from_fn(|i| {
+        let (left, right) = (&left[i], &right[i]);
+        format!("{left:<RIGHT_START$.LEFT_COLUMN$}{right:.RIGHT_COLUMN$}")
+    })
 }
 
 /// The buffers of a box that size and format.
@@ -429,9 +372,9 @@ impl Buffers {
         Some(Buffers { shape, format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
-    fn write(&mut self, lines: &[String], graphs: &[Vec<f32>]) {
+    fn write(&mut self, lines: &[String]) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, graphs, self.shape, self.scale, colours, self.pitch as usize);
+        let picture = painted(lines, self.shape, self.scale, colours, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -480,108 +423,43 @@ impl Buffers {
 
 /// The panel of a presenter.
 pub(super) struct Panel {
-    since: Instant,
-    frames: u32,
-    last: Instant,
-    worst: f64,
-    /// What this took since the last text.
-    cost: Duration,
-    before: Counters,
-    lines: Vec<String>,
+    lines: Option<[String; LINES]>,
     changed: bool,
     buffers: Option<Buffers>,
-    failed: bool,
     /// The picture the failed buffers were for: a change of it tries again.
     failed_at: Option<(DXGI_FORMAT, u32)>,
-    /// The picture's size, as the last draw had it.
-    output: (u32, u32),
-    /// The graphs' samples, 0 to 1 of their scales ([`GRAPHS`]).
-    history: Vec<Vec<f32>>,
     /// [`cpu_times`] at the last text, and when.
     cpu: Option<((u64, u64, u64), Instant)>,
 }
 
 impl Panel {
     pub(super) fn new() -> Panel {
-        watch_f3();
-        let now = Instant::now();
-        Panel {
-            since: now,
-            frames: 0,
-            last: now,
-            worst: 0.0,
-            cost: Duration::ZERO,
-            before: Counters::default(),
-            lines: Vec::new(),
-            changed: false,
-            buffers: None,
-            failed: false,
-            failed_at: None,
-            output: (0, 0),
-            history: vec![Vec::new(); GRAPHS as usize],
-            cpu: None,
-        }
+        Panel { lines: None, changed: false, buffers: None, failed_at: None, cpu: None }
     }
 
-    /// The PC's numbers now, and a sample for each graph.
-    fn sample(&mut self, fps: f64, host: &Host) -> Pc {
-        let now = (cpu_times(), Instant::now());
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-        let (cpu_game, cpu_pc) = match self.cpu.replace(now) {
-            Some((before, at)) => cpu_percent(before, now.0, (now.1 - at).as_secs_f64(), cores),
-            None => (0.0, 0.0),
-        };
-        let (free, total, commit_left) = pc_memory();
-        let (_, private) = process_memory();
-        let [budget, used, ..] = host.video_memory().unwrap_or_default();
-        let ratio = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f32 / b as f32 };
-        let samples = [(fps / 60.0) as f32, (cpu_game / 100.0) as f32, ratio(private, total), ratio(used, budget)];
-        for (graph, sample) in self.history.iter_mut().zip(samples) {
-            if graph.len() == HISTORY {
-                graph.remove(0);
-            }
-            graph.push(sample);
-        }
-        Pc { cpu_game, cpu_pc, free, total, commit_left }
-    }
-
-    /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call. (Not shown it asks for the key's state and no more.)
-    pub(super) fn frame(&mut self, line: bool) {
-        if let Some(kind) = flush_pressed() {
-            crate::resource::ask_flush(kind);
-        }
+    /// The existing one-second meter report is ready. Read the PC once for
+    /// that report; the draw path just draws the same reading until the next.
+    pub(super) fn refresh(&mut self, frame: FrameStats, output: (u32, u32)) {
         if !shown().load(Ordering::Relaxed) {
-            self.frames = 0;
+            self.cpu = None;
+            self.lines = None;
             return;
         }
-        let now = Instant::now();
-        if self.frames == 0 {
-            // Shown from here on, whatever the hidden gap was: a window
-            // that keeps it in `since` and `last` prints the gap as a
-            // frame time (the panel re-shown within a second printed
-            // about a second a frame) and spreads the counters over it.
-            (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
-        }
-        self.frames += 1;
-        self.worst = self.worst.max((now - self.last).as_secs_f64() * 1e3);
-        self.last = now;
-        let elapsed = now - self.since;
-        if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
-            return;
-        }
-        let Some(host) = super::host() else { return };
-        let frames = f64::from(self.frames);
-        let counters = Counters::now();
-        let c = counters.since(self.before, frames);
-        self.before = counters;
-        let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        let ms = elapsed.as_secs_f64() * 1e3 / frames;
-        let pc = self.sample(1e3 / ms.max(0.001), host);
-        self.lines = text(&c, ms, self.worst, cost, pc, self.output, host);
+        let now = (cpu_times(), Instant::now());
+        let cpu = self.cpu.replace(now).map(|(before, at)| {
+            static CORES: OnceLock<f64> = OnceLock::new();
+            let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()) as f64);
+            cpu_percent(before, now.0, (now.1 - at).as_secs_f64(), cores)
+        });
+        let pc = Pc {
+            cpu,
+            process: process_memory(),
+            system: pc_memory(),
+            video: super::made_host().and_then(Host::video_memory_groups)
+                .map(|groups| groups.map(|[budget, used, ..]| [budget, used])),
+        };
+        self.lines = Some(text(frame, pc, output));
         self.changed = true;
-        (self.since, self.frames, self.worst) = (now, 0, 0.0);
-        self.cost = now.elapsed();
     }
 
     /// Records the copy of the box onto `back`, a buffer of the swap chain of
@@ -593,35 +471,37 @@ impl Panel {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
+        middle: Option<(u32, u32)>,
     ) {
+        if !shown().load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(lines) = &self.lines else { return };
         // A failed making of the buffers gives up on this picture only: a
         // resize (or a format change) tries again.
-        let scale = scale(height);
-        if self.failed && self.failed_at == Some((format, scale)) {
+        let scale = scale(height).min((width / size(PANEL, 1).0).max(1));
+        if self.failed_at == Some((format, scale)) {
             return;
         }
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() {
-            return;
-        }
-        let began = Instant::now();
-        self.output = (width, height);
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
-            // (What the card may still read stays: a picture's size changes once or twice in a run.)
-            std::mem::forget(self.buffers.take());
+            if let Some(old) = self.buffers.take() {
+                super::retire(old);
+            }
             self.buffers = Buffers::new(host, PANEL, format, scale);
-            self.failed = self.buffers.is_none();
-            self.failed_at = self.failed.then_some((format, scale));
+            self.failed_at = self.buffers.is_none().then_some((format, scale));
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
         if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines, &self.history);
+            buffers.write(lines);
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
-        self.cost += began.elapsed();
+        let (w, h) = size(PANEL, scale);
+        let y = middle.filter(|&(left, bottom)| left < w && bottom + h <= height)
+            .map_or(0, |(_, bottom)| bottom);
+        buffers.copy(&list.list, back, (0, y), (width, height));
     }
 }
 
@@ -654,22 +534,22 @@ impl Notice {
         let lines: Vec<String> =
             start.into_iter().chain(warmup).chain(crate::streamline::notice()).map(|l| l.to_ascii_uppercase()).collect();
         let columns = lines.iter().map(|l| l.len() as u32).max().unwrap_or(0).min(NOTICE_COLUMNS);
-        let shape = Shape { columns, lines: lines.len() as u32, graphs: 0 };
+        let shape = Shape { columns, lines: lines.len() as u32 };
         Notice { done: lines.is_empty(), lines, shape, since: None, buffers: None, written: false }
     }
 
     /// Records the copy of the notice onto `back` (as [`Panel::draw`]), at
-    /// the top in the middle, while it is due.
-    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
+    /// the top in the middle, while it is due. Returns its left and bottom.
+    pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) -> Option<(u32, u32)> {
         if self.done {
-            return;
+            return None;
         }
         let since = *self.since.get_or_insert_with(Instant::now);
         if since.elapsed() > NOTICE_FOR {
             // (Its buffers stay: the card may still read them.)
             std::mem::forget(self.buffers.take());
             self.done = true;
-            return;
+            return None;
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -680,16 +560,17 @@ impl Notice {
             self.written = false;
             if self.buffers.is_none() {
                 self.done = true;
-                return;
+                return None;
             }
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let buffers = self.buffers.as_mut()?;
         if !std::mem::replace(&mut self.written, true) {
-            buffers.write(&self.lines, &[]);
+            buffers.write(&self.lines);
         }
-        let (w, _) = size(self.shape, scale);
+        let (w, h) = size(self.shape, scale);
         let at = (width.saturating_sub(w) / 2, 24 * scale);
         buffers.copy(&list.list, back, at, (width, height));
+        Some((at.0, at.1 + h))
     }
 }
 
@@ -701,7 +582,7 @@ pub(super) fn advisor_shown() -> &'static AtomicBool {
 }
 
 /// The explainer's box: what holds the frame rate back now, and what helps.
-const ADVISOR: Shape = Shape { columns: 68, lines: 9, graphs: 0 };
+const ADVISOR: Shape = Shape { columns: 68, lines: 9 };
 /// The lines [`advice`] may fill; the last two are the first start's ([`FIRST_START`]).
 const ADVICE_LINES: usize = 7;
 
@@ -906,10 +787,10 @@ impl Advisor {
         let sample = Sample {
             fps: 1e3 / ms.max(0.001),
             ms,
-            gpu_ms: ms - (c[1] / 1e3).min(ms),
-            wait_ms: c[3] / 1e3,
+            gpu_ms: ms - (c[0] / 1e3).min(ms),
+            wait_ms: c[1] / 1e3,
             making: crate::pipeline::making(),
-            dropped: c[8],
+            dropped: c[2],
             vram: gb(used),
             budget: gb(budget),
             cap: cap.unwrap_or(0.0),
@@ -922,8 +803,8 @@ impl Advisor {
         (self.since, self.frames) = (now, 1);
     }
 
-    /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the top in the middle;
-    /// not while the start's notice has that place.
+    /// Records the copy of the box onto `back` (as [`Panel::draw`]), at the
+    /// top in the middle. Returns its left and bottom.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -931,10 +812,9 @@ impl Advisor {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-        notice: bool,
-    ) {
-        if notice || !self.on() || self.lines.is_empty() || self.failed {
-            return;
+    ) -> Option<(u32, u32)> {
+        if !self.on() || self.lines.is_empty() || self.failed {
+            return None;
         }
         if self.first && self.first_since.is_none() {
             self.first_since = Some(Instant::now());
@@ -948,7 +828,7 @@ impl Advisor {
             self.failed = self.buffers.is_none();
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
+        let buffers = self.buffers.as_mut()?;
         if std::mem::take(&mut self.changed) {
             let mut lines = self.lines.clone();
             lines.resize(ADVICE_LINES, String::new());
@@ -956,45 +836,18 @@ impl Advisor {
                 lines.extend(FIRST_START.map(str::to_owned));
             }
             lines.resize(ADVISOR.lines as usize, String::new());
-            buffers.write(&lines, &[]);
+            buffers.write(&lines);
         }
-        let (w, _) = size(ADVISOR, scale);
-        buffers.copy(&list.list, back, (width.saturating_sub(w) / 2, 0), (width, height));
-    }
-}
-
-impl Notice {
-    /// Whether the start's notice is still due.
-    pub(super) fn showing(&self) -> bool {
-        !self.done
+        let (w, h) = size(ADVISOR, scale);
+        let left = width.saturating_sub(w) / 2;
+        buffers.copy(&list.list, back, (left, 0), (width, height));
+        Some((left, h))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A panel re-shown within a second starts its window over: the hidden
-    /// gap is not a frame time (`LONGEST` printed about a second), and the
-    /// counters are not spread over it.
-    #[test]
-    fn a_re_shown_panel_starts_its_window_over() {
-        let was = shown().load(Ordering::Relaxed);
-        shown().store(true, Ordering::Relaxed);
-        let mut p = Panel::new();
-        p.frame(false);
-        // Hidden again, its window frozen where the hide caught it.
-        shown().store(false, Ordering::Relaxed);
-        p.frame(false);
-        p.last -= Duration::from_millis(800);
-        p.since -= Duration::from_millis(800);
-        // Re-shown within the second: the window starts over.
-        shown().store(true, Ordering::Relaxed);
-        p.frame(false);
-        assert_eq!(p.worst, 0.0, "the hidden gap became a frame time");
-        assert_eq!(p.frames, 1);
-        shown().store(was, Ordering::Relaxed);
-    }
 
     /// Every character the lines use has its own picture, and no two look
     /// alike.
@@ -1015,12 +868,12 @@ mod tests {
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
         assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
-        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
-        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
-        assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
+        assert_eq!(generated(27.5, Dlss(None)), "DLSS FG WAITING FOR PRESENT");
+        assert_eq!(generated(27.5, Dlss(Some(0))), "DLSS FG 0X  EST 0.0 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(1))), "DLSS FG 1X  EST 27.5 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(2))), "DLSS FG 2X  EST 55.0 FPS");
+        assert_eq!(generated(27.5, Fsr), "FSR 3 FG TARGET 2X");
+        assert!(generated(999.9, Dlss(Some(6))).len() <= LEFT_COLUMN);
     }
 
     /// The upscaling line names DLSS's mode and preset, and fits the box.
@@ -1029,7 +882,7 @@ mod tests {
         assert_eq!(upscaler(Some(("quality", Some('K')))), "DLSS QUALITY  PRESET K");
         assert_eq!(upscaler(Some(("ultra performance", None))), "DLSS ULTRA PERFORMANCE");
         assert_eq!(upscaler(None), "DLSS OFF  THE TITLE UPSCALES");
-        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= COLUMNS as usize);
+        assert!(upscaler(Some(("ultra performance", Some('M')))).len() <= LEFT_COLUMN);
     }
 
     #[test]
@@ -1039,7 +892,7 @@ mod tests {
             let (width, height) = size(PANEL, scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
             let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, &[], PANEL, scale, colours, pitch);
+            let picture = painted(&lines, PANEL, scale, colours, pitch);
             assert_eq!(picture.len(), pitch * height as usize);
             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
             // The rim is black, the first letter's top row lit in its middle.
@@ -1054,34 +907,31 @@ mod tests {
         }
     }
 
-    /// A graph's newest sample is its rightmost column, as high as its value;
-    /// a column with no sample yet is dark but for the dotted bottom line.
     #[test]
-    fn graphs_are_bars_of_their_samples() {
-        let lines: Vec<String> = Vec::new();
-        let graphs = vec![vec![0.0, 1.0], vec![0.5]];
-        let top = RIM + LINES * CELL.1;
-        let right = RIM + COLUMNS * CELL.0 - 1;
-        let at = |x: u32, y: u32| lit(&lines, &graphs, PANEL, x, y);
-        // First graph, newest sample 1.0: lit from its top down.
-        assert!(at(right, top));
-        assert!(at(right, top + GRAPH - 2));
-        // The one before it, 0.0: dark above the bottom line.
-        assert!(!at(right - 1, top));
-        assert!(!at(right - 1, top + GRAPH - 2));
-        // No sample further left: dark.
-        assert!(!at(right - 5, top + GRAPH - 2));
-        // The bottom line is dotted.
-        assert_ne!(at(RIM, top + GRAPH - 1), at(RIM + 1, top + GRAPH - 1));
-        // Second graph, 0.5: dark at its top, lit near its bottom.
-        let second = top + GRAPH + GRAPH_GAP;
-        assert!(!at(right, second));
-        assert!(at(right, second + GRAPH - 3));
-        // The gap between graphs is dark.
-        assert!(!at(right, top + GRAPH));
-        // The box holds the graphs.
-        let (_, height) = size(PANEL, 1);
-        assert_eq!(height, top + GRAPHS * (GRAPH + GRAPH_GAP) + RIM);
+    fn the_table_shows_the_meter_tail_and_both_memory_segments() {
+        let frame = FrameStats {
+            fps: 28.4, ms: 35.3, gpu_ms: 20.0, wait_ms: 2.0, draws: 12_361.0,
+            dropped: 7_008.0, texture_ms: 0.8,
+            tail_ms: super::super::frame_times_line(&mut (1..=100).rev().map(|i| i as f32).collect()),
+        };
+        let pc = Pc {
+            cpu: Some((35.0, 100.0)),
+            process: (3 << 30, 4 << 30),
+            system: (40 << 30, 64 << 30, 128 << 30),
+            video: Some([[12 << 30, 10 << 30], [32 << 30, 2 << 30]]),
+        };
+        let lines = text(frame, pc, (3840, 2160));
+        for line in &lines {
+            assert!(line.chars().count() <= COLUMNS, "{line}");
+            assert_eq!(line.chars().skip(LEFT_COLUMN).take(2).collect::<String>(), "  ");
+        }
+        assert!(lines[0].starts_with("FPS 28.4  FRAME 35.3 MS"));
+        assert!(lines[1].starts_with("P95 95 P99 99 MAX 100 MS"));
+        assert_eq!(&lines[2][RIGHT_START..], "VRAM 10.00/12.00 GIB");
+        assert_eq!(&lines[3][RIGHT_START..], "SHARED GPU 2.00/32.00 GIB");
+        assert_eq!(&lines[4][RIGHT_START..], "GAME RAM 3.00 GIB");
+        assert_eq!(&lines[5][RIGHT_START..], "GAME COMMIT 4.00 GIB");
+        assert!(lines[8].contains("F3 HIDE"));
     }
 
     /// CPU use in percent: the game's of all processors, the PC's of its
@@ -1094,15 +944,6 @@ mod tests {
         assert!((game - 50.0).abs() < 1e-6);
         assert!((pc - 75.0).abs() < 1e-6);
         assert_eq!(cpu_percent((5, 5, 5), (5, 5, 5), 1.0, 4.0), (0.0, 0.0));
-    }
-
-    /// The PC's lines and the legend fit the box.
-    #[test]
-    fn the_pc_lines_fit() {
-        let pc = Pc { cpu_game: 100.0, cpu_pc: 100.0, free: 127 << 30, total: 128 << 30, commit_left: 199 << 30 };
-        for line in pc_lines(pc).iter().map(String::as_str).chain([LEGEND]) {
-            assert!(line.len() <= COLUMNS as usize, "{line}");
-        }
     }
 
     #[test]
