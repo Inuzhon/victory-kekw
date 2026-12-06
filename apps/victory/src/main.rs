@@ -1,10 +1,12 @@
 //! `victory`: the command-line front end.
 //!
-//! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! The game commands keep their derived files in the user's cache directory.
+//! `nv-profile` writes an NVIDIA application profile when explicitly asked.
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod nvprofile;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -512,6 +514,16 @@ enum Command {
     /// it by itself then.
     #[cfg(windows)]
     GetMfg,
+    /// Inspect or set the NVIDIA shader heap for this executable.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the heap to 1024 or 2048 MiB from an Administrator terminal.
+        #[arg(long, value_name = "MIB", conflicts_with = "remove")]
+        mb: Option<u32>,
+        /// Remove the shader-heap override from this executable's profile.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Show the pads the game would read and, live, what each generic HID
     /// pad (a no-name USB pad and the like) sends: its button numbers, for
     /// `VICTORY_PAD_BUTTONS` in `victory-settings.txt`, its sticks and hat,
@@ -777,6 +789,8 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove } => nvprofile::run(mb, remove),
         #[cfg(windows)]
         Command::Pads { seconds } => {
             play::pad_settings();
