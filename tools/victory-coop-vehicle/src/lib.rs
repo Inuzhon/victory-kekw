@@ -43,6 +43,7 @@ struct Config {
     radius: f32,
     drive_ms: u32,
     hash: Option<u32>,
+    origin: Option<[f32; 3]>,
 }
 
 impl Config {
@@ -54,6 +55,9 @@ impl Config {
             hash: std::env::var("VI_COOP_VEHICLE_HASH")
                 .ok()
                 .and_then(|text| parse_hash(text.trim())),
+            origin: std::env::var("VI_COOP_VEHICLE_ORIGIN")
+                .ok()
+                .and_then(|text| parse_origin(&text)),
         }
     }
 }
@@ -86,6 +90,15 @@ fn env_f32(name: &str, default: f32, minimum: f32, maximum: f32) -> f32 {
         .filter(|value| value.is_finite())
         .unwrap_or(default)
         .clamp(minimum, maximum)
+}
+
+fn parse_origin(text: &str) -> Option<[f32; 3]> {
+    let mut values = text.split(',').filter_map(|part| part.trim().parse::<f32>().ok());
+    let origin = [values.next()?, values.next()?, values.next()?];
+    if values.next().is_some() || origin.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(origin)
 }
 
 fn parse_hash(text: &str) -> Option<u32> {
@@ -192,6 +205,7 @@ struct VehicleProbe {
     avatar_seat: i32,
     swap_seat: i32,
     drive_start: [f32; 3],
+    teleported: bool,
     exited: bool,
     failures: Vec<String>,
     finished: bool,
@@ -212,9 +226,10 @@ impl VehicleProbe {
             vehicle_heading: 0.0,
             character: None,
             avatar: EntityRef::NONE,
-            avatar_seat: 0,
+            avatar_seat: -2,
             swap_seat: 1,
             drive_start: [0.0; 3],
+            teleported: false,
             exited: false,
             failures: Vec::new(),
             finished: false,
@@ -305,7 +320,7 @@ impl VehicleProbe {
     }
 
     fn find_vehicle(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
-        if self.elapsed(timer) > 30_000 {
+        if self.elapsed(timer) > 90_000 {
             self.blocked(
                 host,
                 timer,
@@ -314,11 +329,54 @@ impl VehicleProbe {
             );
             return;
         }
+        if game
+            .predicate(Native::GetIsLoadingScreenActive)
+            .unwrap_or(false)
+            || game
+                .predicate(Native::IsCinematicCamRendering)
+                .unwrap_or(false)
+        {
+            return;
+        }
         let ped = match game.player_ped_id() {
             Ok(ped) if !ped.is_none() && game.does_entity_exist(ped).unwrap_or(false) => ped,
             _ => return,
         };
         self.player = ped;
+        if !self.teleported
+            && self.elapsed(timer) > 5_000
+            && let Some(origin) = self.config.origin
+        {
+            self.teleported = true;
+            self.enter(Phase::FindVehicle, timer);
+            let player_index = game.get_player_index().unwrap_or(0);
+            let result = game.start_player_teleport(
+                player_index,
+                Vector3 {
+                    x: origin[0],
+                    y: origin[1],
+                    z: origin[2],
+                },
+                0.0,
+            );
+            self.event(
+                host,
+                timer,
+                "teleport",
+                &format!(
+                    "\"origin\":{},\"call\":\"{}\"",
+                    position_array(origin),
+                    json_escape(&match &result {
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => error.to_string(),
+                    })
+                ),
+            );
+            return;
+        }
+        if game.is_player_teleport_active().unwrap_or(false) {
+            return;
+        }
         let at = match game.get_entity_coords(ped) {
             Ok(at) => at,
             Err(_) => return,
@@ -356,12 +414,20 @@ impl VehicleProbe {
         let driver = game
             .get_ped_in_vehicle_seat(found, -1)
             .unwrap_or(EntityRef::NONE);
+        let boat = model_flag(game, Native::IsThisModelABoat, self.vehicle_model);
+        let train = model_flag(game, Native::IsThisModelATrain, self.vehicle_model);
+        let wheels = game
+            .entity_predicate(Native::IsVehicleOnAllWheels, found)
+            .unwrap_or(false);
+        let stopped = game
+            .entity_predicate(Native::IsVehicleStopped, found)
+            .unwrap_or(false);
         self.event(
             host,
             timer,
             "vehicle",
             &format!(
-                "\"entity\":{},\"model\":{},\"position\":{},\"heading\":{:.3},\"driver\":{}",
+                "\"entity\":{},\"model\":{},\"position\":{},\"heading\":{:.3},\"driver\":{},\"boat\":{boat},\"train\":{train},\"on_wheels\":{wheels},\"stopped\":{stopped}",
                 found.host_token(),
                 self.vehicle_model,
                 position_array(self.vehicle_start),
@@ -369,6 +435,16 @@ impl VehicleProbe {
                 driver.host_token()
             ),
         );
+        if boat || train {
+            self.event(
+                host,
+                timer,
+                "vehicle_rejected",
+                &format!("\"model\":{},\"reason\":\"boat or train\"", self.vehicle_model),
+            );
+            self.vehicle = EntityRef::NONE;
+            return;
+        }
         self.enter(Phase::Enter, timer);
     }
 
@@ -418,6 +494,7 @@ impl VehicleProbe {
                 Ok(Some((character, ped))) => {
                     self.character = Some(character);
                     self.avatar = ped;
+                    self.avatar_seat = -2;
                     let at = game.get_entity_coords(self.vehicle).unwrap_or(palmhook::WorldPosition {
                         x: self.vehicle_start[0],
                         y: self.vehicle_start[1],
@@ -454,59 +531,132 @@ impl VehicleProbe {
     }
 
     fn seat(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
-        let seat = (0..=3)
-            .find(|seat| game.is_vehicle_seat_free(self.vehicle, *seat).unwrap_or(false));
-        let Some(seat) = seat else {
-            self.blocked(
-                host,
-                timer,
-                "no_free_seat",
-                "the selected vehicle has no free passenger seat",
-            );
+        let Some(character) = self.character else {
+            self.blocked(host, timer, "avatar_missing", "no character to seat");
             return;
         };
-        let result = game.set_ped_into_vehicle(self.avatar, self.vehicle, seat);
+        if self.avatar.is_none() {
+            match game.get_perschar_ped_index(character) {
+                Ok(ped) if !ped.is_none() && game.does_entity_exist(ped).unwrap_or(false) => {
+                    self.avatar = ped;
+                    self.event(
+                        host,
+                        timer,
+                        "avatar_ped",
+                        &format!("\"ped\":{}", ped.host_token()),
+                    );
+                }
+                _ if self.elapsed(timer) > 6_000 => {
+                    self.blocked(
+                        host,
+                        timer,
+                        "avatar_no_ped",
+                        "the character was created but GET_PERSCHAR_PED_INDEX never returned a ped",
+                    );
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if self.avatar_seat < -1 {
+            let seat = (0..=3)
+                .find(|seat| game.is_vehicle_seat_free(self.vehicle, *seat).unwrap_or(false));
+            let Some(seat) = seat else {
+                self.blocked(
+                    host,
+                    timer,
+                    "no_free_seat",
+                    "the selected vehicle has no free passenger seat",
+                );
+                return;
+            };
+            self.avatar_seat = seat;
+            let result = game.set_ped_into_vehicle(self.avatar, self.vehicle, seat);
+            self.event(
+                host,
+                timer,
+                "seat_call",
+                &format!(
+                    "\"seat\":{seat},\"call\":\"{}\"",
+                    json_escape(&match &result {
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => error.to_string(),
+                    })
+                ),
+            );
+            self.enter(Phase::Seat, timer);
+            return;
+        }
         let seated = game
-            .get_ped_in_vehicle_seat(self.vehicle, seat)
+            .get_ped_in_vehicle_seat(self.vehicle, self.avatar_seat)
             .unwrap_or(EntityRef::NONE);
         let using = game
             .get_vehicle_ped_is_using(self.avatar)
             .unwrap_or(EntityRef::NONE);
-        self.avatar_seat = seat;
-        self.event(
-            host,
-            timer,
-            "seated",
-            &format!(
-                "\"seat\":{},\"call\":\"{}\",\"seat_is_avatar\":{},\"using_vehicle\":{},\"seat_free\":{}",
-                seat,
-                json_escape(&match &result {
-                    Ok(()) => "ok".to_string(),
-                    Err(error) => error.to_string(),
-                }),
-                seated == self.avatar,
-                using == self.vehicle,
-                game.is_vehicle_seat_free(self.vehicle, seat).unwrap_or(true)
-            ),
-        );
-        if seated != self.avatar || using != self.vehicle {
+        if seated == self.avatar && using == self.vehicle {
+            self.event(
+                host,
+                timer,
+                "seated",
+                &format!(
+                    "\"seat\":{},\"seat_is_avatar\":true,\"using_vehicle\":true",
+                    self.avatar_seat
+                ),
+            );
+            self.enter(Phase::Drive, timer);
+            self.drive_start = self.vehicle_position(game);
+            let _ = game.set_vehicle_on_ground_properly(self.vehicle);
+            let _ = game.set_vehicle_engine_on(self.vehicle, true);
+            let _ = game.entity_flag(Native::SetVehicleHandbrake, self.vehicle, false);
+            return;
+        }
+        if self.elapsed(timer) > 2_000 {
+            self.event(
+                host,
+                timer,
+                "seated",
+                &format!(
+                    "\"seat\":{},\"seat_is_avatar\":{},\"using_vehicle\":{},\"seat_free\":{}",
+                    self.avatar_seat,
+                    seated == self.avatar,
+                    using == self.vehicle,
+                    game.is_vehicle_seat_free(self.vehicle, self.avatar_seat).unwrap_or(true)
+                ),
+            );
             self.blocked(
                 host,
                 timer,
                 "passenger_seat_failed",
-                "SET_PED_INTO_VEHICLE(avatar, vehicle, seat) did not seat the avatar",
+                "SET_PED_INTO_VEHICLE did not keep the avatar in the passenger seat",
             );
             return;
         }
-        self.enter(Phase::Drive, timer);
-        self.drive_start = self.vehicle_position(game);
-        let _ = game.set_vehicle_engine_on(self.vehicle, true);
-        let _ = game.entity_flag(Native::SetVehicleHandbrake, self.vehicle, false);
+        let _ = game.set_ped_into_vehicle(self.avatar, self.vehicle, self.avatar_seat);
     }
 
     fn drive(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        let current = self.vehicle_position(game);
+        let airborne = !game
+            .entity_predicate(Native::IsVehicleOnAllWheels, self.vehicle)
+            .unwrap_or(true);
         if self.elapsed(timer) < self.config.drive_ms {
-            let _ = game.set_vehicle_forward_speed(self.vehicle, 6.0);
+            if airborne || current[2] > self.drive_start[2] + 2.0 {
+                let _ = game.set_vehicle_forward_speed(self.vehicle, 0.0);
+                let _ = game.entity_flag(Native::SetVehicleHandbrake, self.vehicle, true);
+                self.event(
+                    host,
+                    timer,
+                    "drive_aborted",
+                    &format!(
+                        "\"airborne\":{airborne},\"start_z\":{:.3},\"z\":{:.3}",
+                        self.drive_start[2], current[2]
+                    ),
+                );
+                self.failures.push("drive aborted before the car left the ground".into());
+                self.enter(Phase::Stop, timer);
+                return;
+            }
+            let _ = game.set_vehicle_forward_speed(self.vehicle, 2.0);
             return;
         }
         let end = self.vehicle_position(game);
@@ -755,6 +905,16 @@ fn create_candidate(
         return Ok(None);
     }
     Ok(Some((character, ped)))
+}
+
+fn model_flag(game: &mut NativeContext<'_>, native: Native, model: u32) -> bool {
+    game.invoke(native, &[Value::Hash(model)])
+        .ok()
+        .and_then(|value| match value {
+            Value::Boolean(value) => Some(value),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
