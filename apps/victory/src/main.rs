@@ -9,6 +9,7 @@ mod inspect;
 mod nvprofile;
 #[cfg(windows)]
 mod play;
+mod preload_progress;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -466,6 +467,9 @@ enum Command {
         /// Incrementally prepare title shaders and the recorded loading/slow pipelines.
         #[arg(long)]
         startup: bool,
+        /// Show progress in a small desktop notification.
+        #[arg(long)]
+        notify: bool,
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
         /// Threads and processes for each of its steps, to leave the rest of
@@ -759,7 +763,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
-        Command::Preload { paths, startup, jobs, used, all } => {
+        Command::Preload { paths, startup, notify, jobs, used, all } => {
             // The launcher and the F1 menu's restart pass it as a switch.
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
@@ -767,11 +771,13 @@ fn main() -> Result<()> {
             if let Some(n) = jobs {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
+            let notice = notify.then(preload_progress::Notice::new);
+            let notice = notice.as_ref();
             if startup {
-                return warm::startup(default_paths(paths)?, jobs);
+                return warm::startup(default_paths(paths)?, jobs, notice);
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
+            translate::compile_sources(paths, jobs, false, notice)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
             println!(
@@ -784,8 +790,8 @@ fn main() -> Result<()> {
                     "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
-            warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::run_with_progress(jobs, None, false, used, None, notice)?;
+            warm::into_library(jobs, notice)
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),

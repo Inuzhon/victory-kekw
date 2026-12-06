@@ -608,10 +608,13 @@ fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> Str
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    compile_sources(paths, jobs, false)
+    compile_sources(paths, jobs, false, None)
 }
 
-pub(crate) fn compile_sources(paths: Vec<PathBuf>, jobs: Option<usize>, strict: bool) -> Result<()> {
+pub(crate) fn compile_sources(
+    paths: Vec<PathBuf>, jobs: Option<usize>, strict: bool, notice: Option<&crate::preload_progress::Notice>,
+) -> Result<()> {
+    use crate::preload_progress::{Notice, Stage};
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -621,6 +624,7 @@ pub(crate) fn compile_sources(paths: Vec<PathBuf>, jobs: Option<usize>, strict: 
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    Notice::update(notice, Stage::Scanning, 0, 0);
     // Counted first, from metadata alone, so progress has a total to print against.
     let mut files = Vec::new();
     for root in &paths {
@@ -654,7 +658,10 @@ pub(crate) fn compile_sources(paths: Vec<PathBuf>, jobs: Option<usize>, strict: 
             Err(_) => continue,
         };
         let jobs = sources(&data);
-        for_sources(&jobs, threads, |job| {
+        let stage = Stage::Shaders { file: index + 1, files: files.len() };
+        Notice::update(notice, stage, 0, jobs.len());
+        let checked = AtomicUsize::new(0);
+        let compile = |job: &Source<'_>| {
             let Some(bytes) = job.bytes() else { return };
             let hash = blake3::hash(&bytes);
             if !lock(&seen).insert(hash) {
@@ -670,6 +677,15 @@ pub(crate) fn compile_sources(paths: Vec<PathBuf>, jobs: Option<usize>, strict: 
                 Err(why) => {
                     let mut failed = lock(&failed);
                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                }
+            }
+        };
+        for_sources(&jobs, threads, |job| {
+            compile(job);
+            if notice.is_some() {
+                let n = checked.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_multiple_of(32) || n == jobs.len() {
+                    Notice::update(notice, stage, n, jobs.len());
                 }
             }
         });

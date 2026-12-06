@@ -451,6 +451,10 @@ pub(crate) fn preload(exe: &Path, full: bool, warmup_mark: Option<&Path>) {
     let done = std::env::current_exe().and_then(|program| {
         let mut child = std::process::Command::new(program);
         child.arg("preload");
+        if std::env::var_os("VICTORY_PRELOAD_WINDOW").as_deref() != Some(std::ffi::OsStr::new("0"))
+            && std::env::var_os("VICTORY_WINDOW_OFFSCREEN").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            child.arg("--notify");
+        }
         if full {
             child.arg(&folder);
         } else {

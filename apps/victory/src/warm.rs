@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use crate::preload_progress::{Notice, Stage};
 use victory_hle::known_pipelines as known;
 
 /// Pipelines a process makes before another takes its place: the compiler's
@@ -28,7 +29,7 @@ fn folder() -> Result<PathBuf> {
 
 /// The default play path scans the executable and the title's shader archive.
 /// Full preload remains available for dumps with additional shader carriers.
-pub fn startup(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn startup(paths: Vec<PathBuf>, jobs: Option<usize>, notice: Option<&Notice>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     let shaders = cfg.cache_subdir("shaders")?;
     let dir = cfg.cache_subdir("pipelines")?;
@@ -65,7 +66,7 @@ pub fn startup(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let shader_key = shader_key.finalize().to_hex().to_string();
     if std::fs::read_to_string(&shader_stamp).ok().as_ref() != Some(&shader_key) {
         println!("Preparing shaders from {} title files before play.", inputs.len());
-        crate::translate::compile_sources(inputs, jobs, true)?;
+        crate::translate::compile_sources(inputs, jobs, true, notice)?;
         std::fs::write(shader_stamp, shader_key)?;
     } else {
         println!("Title shader cache is current.");
@@ -102,9 +103,9 @@ pub fn startup(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         return Ok(());
     }
     let workers = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 4)));
-    run(Some(workers), None, false, true, None)?;
+    run_with_progress(Some(workers), None, false, true, None, notice)?;
     let wanted = selected.into_iter().collect();
-    let (visited, saved) = fill_selected(Some(workers), Some(&wanted))?;
+    let (visited, saved) = fill_selected(Some(workers), Some(&wanted), notice)?;
     if saved && library_exists() {
         covered.extend(visited);
         let mut list = pso_key;
@@ -217,11 +218,19 @@ pub fn used_pipelines_recorded() -> Result<bool> {
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+    run_with_progress(jobs, limit, again, used, these, None)
+}
+
+pub fn run_with_progress(
+    jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool,
+    these: Option<String>, notice: Option<&Notice>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
     let began = Instant::now();
+    Notice::update(notice, Stage::Pipelines, 0, 0);
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -293,6 +302,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         all.len()
     );
     let total = all.len();
+    Notice::update(notice, Stage::Pipelines, 0, total);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -324,6 +334,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
                                 let count = state.0.len();
+                                Notice::update(notice, Stage::Pipelines, count + state.2, total);
                                 if count.is_multiple_of(1000) {
                                     println!("{count} of {}, {:.0} s", total, began.elapsed().as_secs_f64());
                                 }
@@ -347,7 +358,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                     println!("pipeline {n} {}: {why}", keys[n]);
                                     let _ = writeln!(lock(&bad_out), "{} fp={fingerprint} {why}", keys[n]);
                                     lock(&answered).insert(n);
-                                    lock(&state).2 += 1;
+                                    let mut state = lock(&state);
+                                    state.2 += 1;
+                                    Notice::update(notice, Stage::Pipelines, state.0.len() + state.2, total);
                                     rest = after;
                                 }
                                 _ => break,
@@ -390,7 +403,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let mut made = made.into_inner().unwrap_or_else(|e| e.into_inner());
         made.sort_unstable();
         if !made.is_empty() {
-            fill_library(&dir, &names, &marks, &made, &done_out)?;
+            fill_library(&dir, &names, &marks, &made, &done_out, notice)?;
         }
     }
     Ok(())
@@ -440,6 +453,7 @@ fn fill_library(
     marks: &str,
     made: &[usize],
     done_out: &Mutex<std::fs::File>,
+    notice: Option<&Notice>,
 ) -> Result<()> {
     /// Threads making at once (`VICTORY_WARM_LIBRARY_THREADS`, 1 to 16).
     const THREADS: usize = 8;
@@ -465,6 +479,7 @@ fn fill_library(
         }
     };
     println!("host pipeline library: making {} pipelines on {threads} threads", made.len());
+    Notice::update(notice, Stage::Library, 0, made.len());
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = made.iter().copied().skip(t).step_by(threads).collect();
@@ -479,6 +494,7 @@ fn fill_library(
                             lock(pending).push(n);
                         }
                         let c = count.fetch_add(1, Ordering::Relaxed) + 1;
+                        Notice::update(notice, Stage::Library, c, made.len());
                         if c.is_multiple_of(250) {
                             println!("{c} of {} in the library, {:.0} s", made.len(), began.elapsed().as_secs_f64());
                         }
@@ -490,6 +506,7 @@ fn fill_library(
             });
         }
     });
+    Notice::update(notice, Stage::Saving, 0, 0);
     flush();
     println!(
         "host pipeline library: {} of {} stored and marked, {:.0} s",
@@ -512,11 +529,11 @@ fn library_workers(jobs: Option<usize>, pipelines: usize) -> usize {
 /// them and they come quickly; those that ended a process are left out. Not
 /// all the known ones: one process holding the compiler's memory for 88,000
 /// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
-    fill_selected(jobs, None).map(drop)
+pub fn into_library(jobs: Option<usize>, notice: Option<&Notice>) -> Result<()> {
+    fill_selected(jobs, None, notice).map(drop)
 }
 
-fn fill_selected(jobs: Option<usize>, wanted: Option<&HashSet<String>>) -> Result<(Vec<String>, bool)> {
+fn fill_selected(jobs: Option<usize>, wanted: Option<&HashSet<String>>, notice: Option<&Notice>) -> Result<(Vec<String>, bool)> {
     let dir = folder()?;
     let cfg = victory_core::Config::load()?;
     known::use_library(cfg.cache_subdir("shaders")?);
@@ -543,6 +560,7 @@ fn fill_selected(jobs: Option<usize>, wanted: Option<&HashSet<String>>) -> Resul
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    Notice::update(notice, Stage::Library, 0, all.len());
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
@@ -552,6 +570,7 @@ fn fill_selected(jobs: Option<usize>, wanted: Option<&HashSet<String>>) -> Resul
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
                     let n = count.fetch_add(1, Ordering::Relaxed) + 1;
+                    Notice::update(notice, Stage::Library, n, total);
                     if n.is_multiple_of(500) {
                         println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
                     }
@@ -559,6 +578,7 @@ fn fill_selected(jobs: Option<usize>, wanted: Option<&HashSet<String>>) -> Resul
             });
         }
     });
+    Notice::update(notice, Stage::Saving, 0, 0);
     let saved = known::keep_library();
     println!(
         "{} of {} in the pipeline library in {:.0} s",
