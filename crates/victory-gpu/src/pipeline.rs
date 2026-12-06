@@ -142,6 +142,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// An opted-in local replacement, with the original kept for PSO fallback.
+    replacement: Option<Vec<u8>>,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -171,7 +173,7 @@ impl Shader {
                 // Time spent here is part of a slow pipeline's time
                 // (`slow-pipelines.txt`); this tells it from the driver's.
                 let began = std::time::Instant::now();
-                let done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked);
                 let elapsed = began.elapsed();
                 let ms = elapsed.as_millis() as u64;
                 if let Some(trace) = crate::run_trace::recorder() {
@@ -188,9 +190,13 @@ impl Shader {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
+                    if !self.masked && !t.mesh_requires_link {
+                        t.replacement = replace::shader(&self.hash, self.stage, &t.host.dxil);
+                    }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let bytes = t.host.dxil.len() + t.replacement.as_ref().map_or(0, Vec::len);
+                    KEPT[3].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 if let Ok(t) = &done
                     && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
@@ -289,6 +295,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     Ok(Translated {
         mesh_requires_link,
         host,
+        replacement: None,
         threads,
         used,
         tables,
@@ -1296,6 +1303,10 @@ pub mod route;
 pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) mod refused;
+#[cfg(windows)]
+mod replace;
+#[cfg(windows)]
+pub use replace::check_files as check_shader_replacement;
 #[cfg(windows)]
 mod usage;
 

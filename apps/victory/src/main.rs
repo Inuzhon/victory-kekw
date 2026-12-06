@@ -388,6 +388,12 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Compare a DXIL replacement's interface with a VIctory host translation.
+    #[cfg(windows)]
+    ShaderReplacementCheck {
+        original: PathBuf,
+        replacement: PathBuf,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -713,6 +719,12 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        #[cfg(windows)]
+        Command::ShaderReplacementCheck { original, replacement } => {
+            victory_gpu::pipeline::check_shader_replacement(&original, &replacement).map_err(anyhow::Error::msg)?;
+            println!("Shader replacement interface matches the original.");
+            Ok(())
+        }
         Command::Translate {
             paths,
             validate,

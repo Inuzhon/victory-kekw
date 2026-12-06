@@ -734,20 +734,24 @@ impl HostPipeline {
         };
         let code = |i: usize| stage_code(stages.get(i).map(|(s, _)| *s));
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let original = code(0);
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: original,
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let (_, made) = with_replacements(original, compute.and_then(replacement_code), shaders, |code| {
+                desc.CS = code;
+                let name = super::library::name("compute", &root_blob, &[&code_bytes(&code)], "");
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            });
             let pso = match made {
                 Ok(pso) => pso,
                 Err(_) if super::library::naming_only() => return None,
@@ -802,10 +806,11 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let mesh_shader = &stages[0].0;
+            let mesh_shader = stages[0].0;
             let original_ms = code(0);
             let original_ps = code(1);
-            let linked = if mesh_shader.translated()?.mesh_requires_link {
+            let requires_link = mesh_shader.translated()?.mesh_requires_link;
+            let linked = if requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 let try_link = || {
                     let pixel = stages.get(1).map(|(pixel, _)| {
@@ -831,10 +836,6 @@ impl HostPipeline {
                 }
             } else {
                 None
-            };
-            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
             };
             let (mut ms, mut ps) = linked.as_ref().map_or((original_ms, original_ps), |(mesh, pixel)| {
                 (bytecode(&mesh.dxil), pixel.as_ref().map_or(original_ps, |pixel| bytecode(&pixel.dxil)))
@@ -878,7 +879,15 @@ impl HostPipeline {
                 });
             #[cfg(not(feature = "diagnostics"))]
             let marked = None;
-            let made = marked.map_or_else(|| make_mesh(ms, ps), Ok).or_else(|error| {
+            let made = if let Some(marked) = marked {
+                Ok(marked)
+            } else {
+                let replacements = (!requires_link)
+                    .then(|| replacement_pair((ms, ps), Some(mesh_shader), pixel)).flatten();
+                let (effective, made) = with_replacements((ms, ps), replacements, shaders, |(ms, ps)| make_mesh(ms, ps));
+                (ms, ps) = effective;
+                made
+            }.or_else(|error| {
                 if !signature_linked || !victory_shader::emit::mesh_link_is_automatic() || super::library::naming_only() {
                     return Err(error);
                 }
@@ -1015,23 +1024,23 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |rectangle: Option<&Vec<u8>>| match rectangle {
+        let name = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, rectangle: Option<&Vec<u8>>| match rectangle {
             Some(rectangle) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&vs), &code_bytes(&ps), rectangle],
+                &[&code_bytes(&desc.VS), &code_bytes(&desc.PS), rectangle],
                 &state,
             ),
             None if geometry.is_some() => super::library::name(
                 "graphics geometry",
                 &root_blob,
-                &[&code_bytes(&vs), &code_bytes(&ps), &code_bytes(&gs)],
+                &[&code_bytes(&desc.VS), &code_bytes(&desc.PS), &code_bytes(&desc.GS)],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&vs), &code_bytes(&ps)],
+                &[&code_bytes(&desc.VS), &code_bytes(&desc.PS)],
                 &state,
             ),
         };
@@ -1047,7 +1056,11 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let replacements = replacement_pair((vs, ps), Some(stages[0].0), pixel);
+        let (_, mut made) = with_replacements((vs, ps), replacements, shaders, |(vs, ps)| {
+            (desc.VS, desc.PS) = (vs, ps);
+            make(&desc, &name(&desc, rect_gs.as_ref()))
+        });
         if made.is_err() && super::library::naming_only() {
             return None;
         }
@@ -1059,7 +1072,7 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, &name(&desc, None));
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1400,6 +1413,50 @@ fn early_skin_normal_probe(
     (pixel_matches && mesh_matches).then_some((probe.mesh.as_ref().map(|pair| pair.marked.as_slice()), probe.pixel.marked.as_slice()))
 }
 
+fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+    D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+}
+
+fn replacement_code(shader: &Arc<Shader>) -> Option<D3D12_SHADER_BYTECODE> {
+    shader.translated()?.replacement.as_deref().map(bytecode)
+}
+
+fn replacement_pair(
+    (first, second): (D3D12_SHADER_BYTECODE, D3D12_SHADER_BYTECODE),
+    first_shader: Option<&Arc<Shader>>,
+    second_shader: Option<&Arc<Shader>>,
+) -> Option<(D3D12_SHADER_BYTECODE, D3D12_SHADER_BYTECODE)> {
+    let first_code = first_shader.and_then(replacement_code);
+    let second_code = second_shader.and_then(replacement_code);
+    (first_code.is_some() || second_code.is_some()).then_some((first_code.unwrap_or(first), second_code.unwrap_or(second)))
+}
+
+fn with_replacements<T: Copy>(
+    original: T,
+    replacement: Option<T>,
+    shaders: &[Arc<Shader>],
+    mut make: impl FnMut(T) -> windows::core::Result<ID3D12PipelineState>,
+) -> (T, windows::core::Result<ID3D12PipelineState>) {
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+
+    if let Some(replacement) = replacement {
+        let made = make(replacement);
+        match &made {
+            Ok(_) => tracing::info!(?shaders, "host pipeline accepted shader replacement"),
+            Err(error) if !super::library::naming_only()
+                && matches!(error.code(), E_INVALIDARG | E_FAIL | DXGI_ERROR_UNSUPPORTED) =>
+            {
+                tracing::warn!(?shaders, %error, "host pipeline refused shader replacement; trying the translation");
+                return (original, make(original));
+            }
+            Err(_) => {}
+        }
+        return (replacement, made);
+    }
+    (original, make(original))
+}
+
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
@@ -1661,6 +1718,25 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn shader_replacement_retries_on_driver_rejection() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+
+        let mut attempts = Vec::new();
+        let (effective, _) = with_replacements(1, Some(2), &[], |code| {
+            attempts.push(code);
+            Err(E_INVALIDARG.into())
+        });
+        assert_eq!((effective, attempts.as_slice()), (1, &[2, 1][..]));
+
+        attempts.clear();
+        let (effective, _) = with_replacements(1, Some(2), &[], |code| {
+            attempts.push(code);
+            Err(E_OUTOFMEMORY.into())
+        });
+        assert_eq!((effective, attempts.as_slice()), (2, &[2][..]));
+    }
 
     #[test]
     fn root_view_bias_is_specific_to_the_srv_and_its_title_slot() {
@@ -2356,6 +2432,7 @@ mod tests {
                 root_uavs,
                 root_indexed_views: Vec::new(),
             },
+            replacement: None,
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
