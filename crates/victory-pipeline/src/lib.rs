@@ -20,4 +20,14 @@ pub trait Converter: Send + Sync {
     /// Bump whenever the output for a given input changes.
     fn version(&self) -> u32;
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+
+    /// Convert consecutive input chunks. Output must match `convert` on the joined bytes.
+    /// A converter that knows how to read the chunks directly can override this method.
+    fn convert_chunks(&self, chunks: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+        match chunks {
+            [] => self.convert(&[]),
+            [input] => self.convert(input),
+            _ => self.convert(&chunks.concat()),
+        }
+    }
 }

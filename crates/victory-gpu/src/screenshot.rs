@@ -335,8 +335,8 @@ mod tests {
         assert!(take().is_none());
         request(PathBuf::from("a.png"));
         request(PathBuf::from("b.png"));
-        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path == PathBuf::from("a.png")));
-        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path == PathBuf::from("b.png")));
+        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path.as_path() == std::path::Path::new("a.png")));
+        assert!(matches!(take(), Some(Request(Destination::Title(path))) if path.as_path() == std::path::Path::new("b.png")));
         assert!(take().is_none());
     }
 

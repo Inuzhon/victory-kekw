@@ -16390,7 +16390,7 @@ impl Meter {
             // The placement ledger, every 5 seconds (see docs/memory-separation.md).
             static LAST_PLACEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let now = crate::host::now_ms();
-            if LAST_PLACEMENT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            if LAST_PLACEMENT.try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
                 (now.saturating_sub(last) >= 5_000).then_some(now)
             }).is_ok() {
                 crate::residency::placement_line(host().and_then(Host::video_memory_groups));

@@ -10,9 +10,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::Layout;
+use std::alloc::{Allocator, Global, Layout};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
@@ -130,9 +131,21 @@ pub struct ApuResult {
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
 
-pub struct Connection {
-    memory: *mut u8,
+/// Zeroed, aligned work memory remains owned by the connection while the title uses its pointer.
+struct WorkMemory {
+    ptr: NonNull<u8>,
     layout: Layout,
+}
+
+impl Drop for WorkMemory {
+    fn drop(&mut self) {
+        // SAFETY: this is the live allocation returned by Global for this exact layout.
+        unsafe { Global.deallocate(self.ptr, self.layout) };
+    }
+}
+
+pub struct Connection {
+    memory: WorkMemory,
     event: HANDLE,
     options: u32,
     per_stream: u32,
@@ -184,17 +197,14 @@ pub extern "system" fn XApuConnect(
     let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
         return E_INVALIDARG;
     };
-    // SAFETY: non-zero size.
-    let memory = unsafe { std::alloc::alloc_zeroed(layout) };
-    if memory.is_null() {
+    let Ok(buffer) = Global.allocate_zeroed(layout) else {
         return E_OUTOFMEMORY;
-    }
+    };
+    let memory = WorkMemory { ptr: buffer.cast(), layout };
     let event = if input.options & RESULT_EVENT != 0 {
         // SAFETY: plain auto-reset event, no name.
         let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
         if event.is_null() {
-            // SAFETY: allocated above with `layout`.
-            unsafe { std::alloc::dealloc(memory, layout) };
             return E_OUTOFMEMORY;
         }
         event
@@ -210,14 +220,13 @@ pub extern "system" fn XApuConnect(
     );
     let connection = Box::new(Connection {
         memory,
-        layout,
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
         process: input.process,
         chunk: input.frames_per_output as usize,
         state: Mutex::new(State {
-            streams: (0..streams).map(|_| None).collect(),
+            streams: Vec::from_fn(streams, |_| None),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -227,7 +236,7 @@ pub extern "system" fn XApuConnect(
     // SAFETY: checked non-null.
     unsafe {
         output.write(ConnectOutput {
-            memory: memory.cast(),
+            memory: connection.memory.ptr.as_ptr().cast(),
             result_event: event,
         });
         handle.write(Box::into_raw(connection));
@@ -245,8 +254,6 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
         // SAFETY: our event.
         unsafe { CloseHandle(connection.event) };
     }
-    // SAFETY: allocated in `XApuConnect` with this layout.
-    unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
     S_OK
 }
 
@@ -360,7 +367,7 @@ fn report_decode(process: u32, result: &ApuResult) {
         }
         return;
     }
-    if REFUSED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then(|| n + 1)).is_ok() {
+    if REFUSED.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then(|| n + 1)).is_ok() {
         tracing::warn!(process, kind, stream, input_length,
             error = format_args!("{error:#x}"), "XApu: audio command refused");
     }
@@ -727,7 +734,13 @@ mod tests {
         let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
         let mut handle = std::ptr::null_mut();
         assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
-        (handle, output.memory.cast())
+        let memory = output.memory.cast::<u8>();
+        assert!(!memory.is_null());
+        assert!((memory as usize).is_multiple_of(16));
+        // SAFETY: the live connection returned this initialized range of the requested size.
+        let bytes = unsafe { std::slice::from_raw_parts(memory, input.memory as usize) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        (handle, memory)
     }
 
     fn run(handle: *mut Connection, command: *const CommandId) -> ApuResult {

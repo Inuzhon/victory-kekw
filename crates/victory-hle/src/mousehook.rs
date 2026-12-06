@@ -190,9 +190,7 @@ pub fn sync_vehicle_auto_center_from_env() {
 /// environment variable so the F1 menu stays consistent. Returns the new
 /// `disabled` state (`true` = auto-center bypassed).
 pub fn toggle_vehicle_auto_center() -> bool {
-    let prev = AUTO_CENTER_DISABLED
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(!v))
-        .unwrap_or_else(|v| v);
+    let prev = AUTO_CENTER_DISABLED.fetch_not(Ordering::SeqCst);
     let disabled = !prev;
     // SAFETY: Windows environment block is synchronized by std's lock;
     // `menu.rs` and `sync_vehicle_auto_center_from_env` follow the same contract.

@@ -94,9 +94,9 @@ Running a title: `victory run <exe> --console series-s|series-x --execute`, or t
 
 ## Runtime/Tooling Preferences
 
-- **Rust, pinned.** `rust-toolchain.toml` pins `1.98.1` with target `x86_64-pc-windows-msvc` and components rustfmt + clippy; `rust-version = 1.88` is the declared MSRV. Workspace `resolver = "3"`, `edition = "2024"` — 2024 syntax is in use (`#[unsafe(no_mangle)]`, `unsafe extern`, let-chains).
+- **Rust, pinned.** Use the toolchain in `rust-toolchain.toml`. When adopting newer stable APIs, check the workspace's `rust-version` in `Cargo.toml`.
 - **Windows-only in practice.** Nothing fails to compile elsewhere (there is no `compile_error!`), but `cfg(not(windows))` paths are stubs and CI only runs `windows-latest`. Never claim Linux support from green CI; `docs/linux-proton.md` covers cross-building with `cargo xwin` plus Proton.
-- **Cargo only; `--locked` everywhere.** Commit `Cargo.lock` with any dependency change. Note that the lockfile is hashed into `VICTORY_TRANSLATOR` (`crates/victory-gpu/build.rs:24-28`), so churning it invalidates every user's shader cache.
+- **Cargo only.** Use `--locked` and include `Cargo.lock` with dependency changes. The compiler pin and the translator's locked dependencies contribute to the shader cache key (`crates/victory-gpu/build.rs`).
 - **`cargo xtask` is the repo tool** (`.cargo/config.toml` aliases it to `run --quiet --package xtask --`).
 - **Vendor SDKs are never in the tree.** `Get-NVIDIA-DLSS.cmd` (Streamline, `nvngx_dlss.dll`, `sl.interposer.dll` → `nvidia-sdk\`), `Get-AMD-FSR.cmd` (FidelityFX → `amd-sdk\`) and `victory get-d3d12` (Agility SDK → `D3D12\` beside the exe) fetch them at run time. They are not needed to build.
 - **Line endings**: `*.ps1` and `*.cmd` are CRLF, everything else LF (`.gitattributes`).

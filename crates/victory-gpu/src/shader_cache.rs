@@ -420,6 +420,15 @@ struct Translate<F> {
     produced: Mutex<Option<HostShader>>,
 }
 
+impl<F: Fn(&[u8]) -> Result<HostShader, String>> Translate<F> {
+    fn convert_container(&self, container: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let shader = (self.translate)(container).map_err(anyhow::Error::msg)?;
+        let encoded = encode(&shader);
+        *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
+    }
+}
+
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         "shader.dxil"
@@ -429,12 +438,19 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        // On a miss the cache concatenates [build, container] back into
-        // `input` for us; the build prefix is always 32 bytes.
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        let encoded = encode(&shader);
-        *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
-        Ok(encoded)
+        let container = input
+            .get(32..)
+            .ok_or_else(|| anyhow::anyhow!("missing shader build fingerprint"))?;
+        self.convert_container(container)
+    }
+
+    fn convert_chunks(&self, chunks: &[&[u8]]) -> anyhow::Result<Vec<u8>> {
+        match chunks {
+            // The build fingerprint goes into the hash, and the translator reads the original bytes.
+            [build, container] if build.len() == 32 => self.convert_container(container),
+            [input] => self.convert(input),
+            _ => self.convert(&chunks.concat()),
+        }
     }
 }
 
@@ -856,7 +872,11 @@ mod tests {
         let build = [7u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
-        let translate = |_: &[u8]| {
+        let translate = |input: &[u8]| {
+            assert!(
+                std::ptr::eq(input, container),
+                "translate the original container without copying"
+            );
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };

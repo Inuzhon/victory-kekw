@@ -154,7 +154,7 @@ pub(super) fn activity() -> (usize, usize) {
 pub(super) fn enqueue(key: Key, bytes: Arc<Vec<u8>>) {
     let Some(store) = CACHE.get().filter(|store| store.can_write.load(Relaxed)) else { return };
     let size = bytes.capacity();
-    let Ok(before) = store.queued.fetch_update(Relaxed, Relaxed, |n| {
+    let Ok(before) = store.queued.try_update(Relaxed, Relaxed, |n| {
         n.checked_add(size).filter(|&after| after <= WRITE_QUEUE_BYTES)
     }) else {
         streaming::add(Count::DiskWriteDropped, 1);

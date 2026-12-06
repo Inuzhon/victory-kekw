@@ -233,8 +233,8 @@ impl InUse {
 
     /// Memory [`InUse::lend`] counted came back (or was let go).
     fn back(&self, size: u64, need: u64) {
-        let _ = self.now[class(size)].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-        let _ = self.need_now.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(need)));
+        let _ = self.now[class(size)].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        let _ = self.need_now.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(need)));
     }
 
     /// The most in use at once since the last call, and what is in use now;

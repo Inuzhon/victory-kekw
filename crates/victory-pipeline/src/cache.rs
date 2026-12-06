@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -134,9 +135,8 @@ impl Cache {
     }
 
     /// As [`get_or_convert`], but hashes a sequence of chunks in order
-    /// without concatenating them. On a hit nothing is allocated; on a
-    /// miss the chunks are concatenated exactly once before being handed
-    /// to `Converter::convert`.
+    /// without concatenating them. On a miss the converter receives the chunks
+    /// directly and can read them without allocating a contiguous copy.
     ///
     /// Useful when the cache input is naturally built from a fixed prefix
     /// (a build fingerprint, settings) plus one large payload: concatenating
@@ -179,35 +179,30 @@ impl Cache {
         if path.is_file() && valid(&path) {
             return Ok(path);
         }
-        let total: usize = chunks.iter().map(|c| c.len()).sum();
-        let mut input = Vec::with_capacity(total);
-        for c in chunks {
-            input.extend_from_slice(c);
-        }
-        Self::publish(&path, converter, &input)?;
+        Self::publish(&path, converter, chunks)?;
         Ok(path)
     }
 
     /// Convert and atomically publish without looking for an existing entry.
     pub fn convert_and_store(&self, key: &CacheKey, converter: &dyn Converter, input: &[u8]) -> Result<()> {
-        Self::publish(&self.path_for(key), converter, input)
+        Self::publish(&self.path_for(key), converter, &[input])
     }
 
-    fn publish(path: &Path, converter: &dyn Converter, input: &[u8]) -> Result<()> {
+    fn publish(path: &Path, converter: &dyn Converter, chunks: &[&[u8]]) -> Result<()> {
         let output = converter
-            .convert(input)
+            .convert_chunks(chunks)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
         let dir = path.parent().expect("hashed path has a parent");
         std::fs::create_dir_all(dir)?;
         // Write-then-rename so readers never see partial output.
-        let (tmp, mut file) = tempfile_in(dir)?;
-        let written = file.write_all(&output);
-        drop(file);
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error.into());
+        let (tmp, file) = tempfile_in(dir)?;
+        let tmp = remove_staging_on_drop(tmp);
+        {
+            // Close before renaming, or before removing a failed write on Windows.
+            let mut file = file;
+            file.write_all(&output)?;
         }
-        publish_staging(&tmp, path, |staging, destination| {
+        publish_staging(tmp, path, |staging, destination| {
             std::fs::rename(staging, destination)
         })?;
         Ok(())
@@ -275,13 +270,18 @@ fn touch(path: &Path, meta: &std::fs::Metadata) {
     }
 }
 
+fn remove_staging_on_drop(path: PathBuf) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
+    DropGuard::new(path, |path| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
 fn publish_staging(
-    staging: &Path,
+    staging: DropGuard<PathBuf, impl FnOnce(PathBuf)>,
     destination: &Path,
     rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    if let Err(error) = rename(staging, destination) {
-        let _ = std::fs::remove_file(staging);
+    if let Err(error) = rename(&staging, destination) {
         // Another publisher may have won the rename race (notably on Windows).
         // Return its file to the existing decode validation, but do not hide
         // the rename error when no regular file was published.
@@ -290,6 +290,7 @@ fn publish_staging(
         }
         return Err(error);
     }
+    drop(DropGuard::dismiss(staging));
     Ok(())
 }
 
@@ -589,7 +590,7 @@ mod tests {
         let destination = dir.path().join("destination");
         std::fs::write(&staging, b"local output").unwrap();
 
-        publish_staging(&staging, &destination, |_, _| {
+        publish_staging(remove_staging_on_drop(staging.clone()), &destination, |_, _| {
             std::fs::write(&destination, b"other publisher output").unwrap();
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -612,7 +613,7 @@ mod tests {
         let destination = dir.path().join("destination");
         std::fs::write(&staging, b"local output").unwrap();
 
-        let error = publish_staging(&staging, &destination, |_, _| {
+        let error = publish_staging(remove_staging_on_drop(staging.clone()), &destination, |_, _| {
             Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "rename failed",

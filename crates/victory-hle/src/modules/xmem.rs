@@ -2316,23 +2316,22 @@ fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, runs_
         for run in runs {
             let base = to + k * PAGE;
             let len = run * PAGE;
-            let one = run > 1
-                && if one_placeholder(physical, base, len) {
-                    if !map(physical, base, len, slices[k].clone()) {
-                        return false;
-                    }
-                    true
-                } else {
-                    // Memory no view of ours left holes in: mostly part of
-                    // one placeholder the title reserved, which is cut there
-                    // (else nothing is changed, and it goes page by page).
-                    (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
-                        && map_as(physical, base, len, slices[k].clone(), true)
-                };
-            if !one {
-                for page in k..k + run {
-                    if !map(physical, to + page * PAGE, PAGE, slices[page].clone()) {
-                        return false;
+            if run > 1 && one_placeholder(physical, base, len) {
+                if !map(physical, base, len, slices[k].clone()) {
+                    return false;
+                }
+            } else {
+                // Memory no view of ours left holes in: mostly part of
+                // one placeholder the title reserved, which is cut there
+                // (else nothing is changed, and it goes page by page).
+                let one = run > 1
+                    && (k..k + run).all(|page| !physical.holes.contains_key(&(to + page * PAGE)))
+                    && map_as(physical, base, len, slices[k].clone(), true);
+                if !one {
+                    for page in k..k + run {
+                        if !map(physical, to + page * PAGE, PAGE, slices[page].clone()) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -4020,7 +4019,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     let standard = victory_gpu::console::current().title_memory().1;
     let moved = kind == TITLE_TO_SYSTEM
         && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 t.checked_add(size).filter(|&t| t <= standard)
             })
             .is_ok();

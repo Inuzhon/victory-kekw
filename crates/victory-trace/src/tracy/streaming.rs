@@ -97,7 +97,7 @@ pub fn texture_published(slot: u32, frames: u64) {
     peak(Peak::TextureWaitFrames, frames);
     #[cfg(feature = "tracy")]
     if frames >= 3 && active()
-        && SLOT_NOTES.fetch_update(Relaxed, Relaxed, |n| (n < 3).then_some(n + 1)).is_ok()
+        && SLOT_NOTES.try_update(Relaxed, Relaxed, |n| (n < 3).then_some(n + 1)).is_ok()
         && let Some(client) = super::connected_client()
     {
         client.message(&format!("Texture slot {slot} published after {frames} frames"), 0);
