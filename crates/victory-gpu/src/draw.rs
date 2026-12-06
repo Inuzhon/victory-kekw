@@ -5272,9 +5272,20 @@ impl State {
     /// reflections hold earlier frames' bytes.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        let Some(stage) = p.stages.first().filter(|s| s.shader.ambient == Some(crate::ambient::Role::Miss)) else {
+            return false;
+        };
+        if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP")) {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if layer == crate::ambient::MISS_ALPHA && stage.shader.hash == "06bb6e728c7c99bf"
+            && victory_shader::emit::clear_glass_reflection_misses()
+        {
+            once!("initialising unresolved glass reflection samples to zero (VICTORY_GLASS_MISS_CLEAR=1)");
+            return false;
+        }
+        matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

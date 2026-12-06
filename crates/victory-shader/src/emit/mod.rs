@@ -436,6 +436,14 @@ pub fn bvh_miss() -> bool {
     lower::intersect::bvh_miss()
 }
 
+/// Test initializing the colour of unresolved glass rays when tracing is off.
+pub fn clear_glass_reflection_misses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_GLASS_MISS_CLEAR").is_some_and(|v| v == "1") && bvh_miss() && !hw_rt()
+    })
+}
+
 /// The name of every `VICTORY_*` switch the translator's source reads (found
 /// by `build.rs`; its tests' own among them). For whoever keys a cache on a
 /// translation, to notice a switch that is not in the key yet.

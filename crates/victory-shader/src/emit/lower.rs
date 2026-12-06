@@ -172,35 +172,42 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_particles(parts, counted, None)
+    lower_colour(parts, counted, None, None)
 }
 
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
     if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
-        return lower_with_particles(parts, counted_in_threads(parts), Some(knee));
+        return lower_colour(parts, counted_in_threads(parts), Some(knee), None);
+    }
+    // CS_RayMiss_de6b91a6 writes one radiance texel for each unresolved ray.
+    const RAY_MISS: [u8; 16] = [0xd9, 0x23, 0xed, 0x25, 0xc5, 0xd8, 0xa3, 0x9b, 0x15, 0xeb, 0xb3, 0x28, 0x1b, 0xed, 0x60, 0x53];
+    if digest == RAY_MISS && super::clear_glass_reflection_misses()
+        && let Some(surface) = parts.native.layout.iter().position(|p| p.root == RootType::Constants && p.slot == 2)
+    {
+        return lower_colour(parts, counted_in_threads(parts), None, Some(surface));
     }
     lower(parts)
 }
 
-fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
+fn lower_colour(parts: &Parts, counted: bool, knee: Option<f32>, glass_miss_surface: Option<usize>) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, counted, knee, glass_miss_surface, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered as it was: the
     // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, knee, plan) {
+    match lower_with(parts, counted, knee, glass_miss_surface, plan) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, counted, knee, glass_miss_surface, rayquery::Plan::default())?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -211,7 +218,7 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
     }
 }
 
-fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, glass_miss_surface: Option<usize>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let primitive_masks = (parts.native.stage == HwStage::Gs)
         .then(|| geometry::primitive_masks(parts.p))
         .transpose()
@@ -223,6 +230,7 @@ fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::P
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, rq, primitive_masks);
         lower.particle_knee = knee;
+        lower.glass_miss_surface = glass_miss_surface;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -610,6 +618,7 @@ struct Lower<'a> {
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     particle_knee: Option<f32>,
+    glass_miss_surface: Option<usize>,
     small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     particle_source_scale: Option<(usize, V)>,
@@ -1876,6 +1885,7 @@ impl<'a> Lower<'a> {
             mode16: round16::Mode::Default,
             code_table: None,
             particle_knee: None,
+            glass_miss_surface: None,
             small_particle_weight: None,
             particle_source_scale: None,
             counters: HashMap::new(),
@@ -12956,6 +12966,16 @@ impl<'a> Lower<'a> {
             // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
             for v in &mut vals {
                 *v = self.scrub_nan(*v);
+            }
+            // Initialise the alpha layer's missed samples before the screen-space resolve.
+            // The title still selects which pixels to write, and water keeps its sky colour.
+            if let Some(param) = self.glass_miss_surface && let Val::I32(layer) = self.user(param, 0) {
+                let alpha = self.s.m.i32(1);
+                let clear = self.s.m.cmp(c, pred::EQ, layer, alpha);
+                let zero = self.s.m.f32(0);
+                for v in &mut vals {
+                    *v = self.s.m.select(c, clear, zero, *v);
+                }
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
