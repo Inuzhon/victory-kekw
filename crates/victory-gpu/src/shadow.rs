@@ -6140,6 +6140,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        crate::streamed::invalidate(address as usize, len as usize);
         // A slot made before a longer window took the place of this one's
         // window may be what the shaders write through.
         self.forward(address, len, |before, address, len| before.gpu_writes(list, address, len));
@@ -7384,6 +7385,9 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if let Some(copied) = self.refresh_placed_span(from, to) {
+            return copied;
+        }
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
@@ -7414,6 +7418,37 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// The pager has announced this range complete. Mutable and sparse copies
+    /// keep the ordinary refresh path. Snapshot before publishing so an
+    /// unreadable page cannot turn into a cached copy of partial data.
+    fn refresh_placed_span(&self, from: usize, to: usize) -> Option<usize> {
+        let len = to - from;
+        if len > 2 << 20 || self.tiled.is_some() || self.stores_kept() || !self.blocks_match_card() {
+            return None;
+        }
+        let claim = crate::streamed::read(self.id, from, to)?;
+        let crate::streamed::Read::Fill { at, generation } = claim else { return Some(0) };
+        let _zone = victory_trace::tracy_zone!("Geometry read and fill announced span");
+        let _copy = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        thread_local! {
+            static SPAN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        SPAN.with_borrow_mut(|bytes| {
+            bytes.resize(len, 0);
+            if !crate::host::read_into(from as *const u8, bytes) {
+                return None;
+            }
+            let offset = from - self.start as usize;
+            crate::streamed::fill(at, generation, self.id, from..to, || {
+                // SAFETY: update_ranges clipped this span to the dense CPU
+                // mapping, and the staging bytes are private to this thread.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(offset), len) };
+                self.changed(offset, offset + len);
+                self.card_changed(offset, offset + len);
+            }).then_some(len)
+        })
     }
 
 }
@@ -7988,6 +8023,7 @@ impl Shadow {
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        crate::streamed::invalidate(address, bytes.len());
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
             return;

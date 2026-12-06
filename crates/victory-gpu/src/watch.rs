@@ -3833,6 +3833,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::streamed::invalidate(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3858,6 +3859,7 @@ pub fn writing(at: usize, len: usize) {
 /// `SoftViews`) intact so the next refresh reports only the written blocks
 /// without tearing down and re-arming protections.
 pub fn stream_written(at: usize, len: usize, all_views: bool) {
+    crate::streamed::invalidate(at, len);
     if len == 0 {
         return;
     }
@@ -3892,6 +3894,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::streamed::invalidate(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3974,6 +3977,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::streamed::invalidate(at, len);
     if len == 0 {
         return;
     }
@@ -4363,6 +4367,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::streamed::invalidate(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -4383,6 +4388,7 @@ pub fn title_memory_notes_gathered<R>(f: impl FnOnce() -> R) -> R {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::streamed::invalidate(at, len);
     crate::texback::remapped(at, len);
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);

@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use victory_trace::tracy::streaming::{self, Count};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -542,7 +543,8 @@ impl HostHeap {
         // there was no shader-visible descriptor write.
         let kept_visible = matches!(reason, "mirror_keep_visible_mips"
             | "show_ahead_keep_visible_mips" | "show_after_keep_visible_mips"
-            | "show_ahead_reuse_visible_mips" | "show_after_reuse_visible_mips");
+            | "show_ahead_reuse_visible_mips" | "show_after_reuse_visible_mips"
+            | "older_submits_keep_visible_mips" | "older_submits_reuse_visible_mips");
         if !(old.matches_journal() || new.matches_journal())
             || (!kept_visible && old.key == new.key && old.host.resource == new.host.resource && old.kind == new.kind)
         {
@@ -4489,6 +4491,8 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
+            let replaced_texture = streaming::active() && is_texture_view(&view)
+                && old.as_ref().is_some_and(is_texture_view);
             let kept = old.is_some_and(|old| {
                 if let Some(stage) = stage {
                     self.keep_delayed_visible_mips(index, handle, [shown, key], &old, &view, stage)
@@ -4496,6 +4500,9 @@ impl HostHeap {
                     kept_meanwhile(&old, &view)
                 }
             });
+            if replaced_texture {
+                streaming::add(if kept { Count::TextureHeld } else { Count::TexturePlaceholder }, 1);
+            }
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 let before = self.before_slot_publish(index, shown);
@@ -4707,6 +4714,8 @@ impl HostHeap {
             *flips = wait;
             ready
         };
+        #[cfg(feature = "tracy")]
+        let _zone = (!ready.is_empty()).then(|| victory_trace::tracy_zone!("Textures publish delayed bindings"));
         // Held back by `show_new_later`: no longer once flipped.
         {
             let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -4767,6 +4776,7 @@ impl HostHeap {
                 if let Some(since) = f.late {
                     late_flipped += 1;
                     let frames = crate::frame::current().saturating_sub(since);
+                    streaming::texture_published(f.index, frames);
                     let n = LATE[0].fetch_add(1, Relaxed) + 1;
                     let all = LATE[1].fetch_add(frames, Relaxed) + frames;
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
@@ -4893,6 +4903,7 @@ impl HostHeap {
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index, "slot_evict");
+        streaming::add(Count::TextureEvicted, 1);
         Some(true)
     }
 
@@ -4918,6 +4929,7 @@ impl HostHeap {
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index, "slot_evict");
+        streaming::add(Count::TextureEvicted, 1);
         Some(true)
     }
 
@@ -6230,6 +6242,11 @@ impl HostHeap {
         };
         let mut already_tabled = false;
         if shown != key {
+            // A placed descriptor waits for a draw, so it only reaches
+            // the older-submissions branch once for_draw is true.
+            let prior_mip_state = (for_draw && !self.sampler
+                && matches!(&view, View::Placed(..)) && is_texture_view(&view) && keep_visible_mips())
+                .then(|| self.visible_mip_state(index));
             let frame = crate::frame::current();
             if tabled_read {
                 self.stamp_tabled_atomic(index, is_texture_view(&view), frame);
@@ -6263,6 +6280,7 @@ impl HostHeap {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    streaming::add(Count::TextureHeld, 1);
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some((view, already_tabled));
@@ -6278,6 +6296,7 @@ impl HostHeap {
                     };
                     rewritten(kin, kept);
                     if kept {
+                        streaming::add(Count::TextureHeld, 1);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some((view, already_tabled));
@@ -6303,7 +6322,27 @@ impl HostHeap {
                     return Some((view, already_tabled));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| kept_meanwhile(&old, &view));
+                let replaced_texture = streaming::active() && old.as_ref().is_some_and(is_texture_view);
+                let kept = old.is_some_and(|old| {
+                    if let Some(state) = prior_mip_state {
+                        self.keep_delayed_visible_mips(index, handle, [shown, key], &old, &view,
+                            MipKeepStage::OlderSubmissions { state, after })
+                    } else {
+                        kept_meanwhile(&old, &view)
+                    }
+                });
+                // The mip check can span a guest descriptor rewrite. As in
+                // show_later, leave publication of the replacement to its own record.
+                if prior_mip_state.is_some() && record_key(handle) != key {
+                    NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&own);
+                    let _ = self.visible_mip_keeps.take(index, None);
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some((view, already_tabled));
+                }
+                if replaced_texture {
+                    streaming::add(if kept { Count::TextureHeld } else { Count::TexturePlaceholder }, 1);
+                }
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     let before = self.before_slot_publish(index, shown);
@@ -6350,6 +6389,11 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             let stand_in = if kept.is_none() && !self.sampler {
+                if streaming::active() && shown != 0 && is_texture_view(&view)
+                    && view_at(shown as u32, (shown >> 32) as u32).as_ref().is_some_and(is_texture_view)
+                {
+                    streaming::add(Count::TexturePlaceholder, 1);
+                }
                 neutral_for(&view, self.at(index))
             } else {
                 None
@@ -6381,7 +6425,7 @@ impl HostHeap {
         Some((view, already_tabled))
     }
 
-    /// Keep a slot's existing BC7 descriptor through a late rewrite that
+    /// Keep a slot's existing descriptor through a late rewrite that
     /// would otherwise put the neutral texture in it. The texture pass
     /// still sees the new guest record and uploads it in the usual way.
     fn keep_delayed_visible_mips(
@@ -6398,7 +6442,7 @@ impl HostHeap {
         let now = crate::host::now_us();
         let saved = stage.prior_state().and_then(|state| {
             let saved = self.visible_mip_keeps.get(index)?;
-            if saved.keys != keys || saved.handle != handle || saved.state != state || !saved.live(present, now) {
+            if !saved.applies(keys, handle, state, present, now) {
                 return None;
             }
             // The slot still holds this live COM object. Its id cannot be
@@ -6441,19 +6485,20 @@ impl HostHeap {
         if total <= 32 || total.is_power_of_two() {
             tracing::info!(
                 total, reason, heap_id = self.id, slot = index, handle, old_key, new_key,
+                after = stage.after(),
                 reused, proof_age_us = now.saturating_sub(evidence.checked_at), proof_present = evidence.present,
                 slot_state = evidence.state, old_address = evidence.old_address, new_address = evidence.new_address,
                 first_mip = evidence.first_mip, prefix_bytes = evidence.prefix_bytes, visible_bytes = evidence.visible_bytes,
                 old_host_serial = evidence.held.serial, old_host_base = evidence.held.base,
                 held_from = evidence.held.first, held_bytes = evidence.held.bytes,
-                "kept the old slot with equal visible BC7 mips and a matching staging digest (VICTORY_KEEP_SHOWN=visible-mips)"
+                "kept the old slot with equal visible mips and a matching staging digest (VICTORY_KEEP_SHOWN=visible-mips)"
             );
         }
         if !reused {
             self.visible_mip_keeps.remember(index, evidence, present, now);
         }
         #[cfg(feature = "diagnostics")]
-        self.after_slot_publish(index, self.before_slot_publish(index, old_key), [handle, new_key], reason, 0);
+        self.after_slot_publish(index, self.before_slot_publish(index, old_key), [handle, new_key], reason, stage.after());
         true
     }
 
@@ -7918,7 +7963,7 @@ fn kin(old: &View, new: &View) -> Kin {
 /// showing the one it shows until the new one is made and its upload has run
 /// (`VICTORY_KEEP_SHOWN`): 0: never, it reads as zeros, then as the neutral
 /// texture; 1: one of the same kind in another place or size; 2: any of the
-/// same dimension; `checked` (the default): as 1, except that a texture of
+/// same dimension; `checked`: as 1, except that a texture of
 /// the same description placed elsewhere ([`Kin::Moved`]) is kept only when
 /// both memories begin and end with the same 4 KiB.
 fn keep_shown() -> u8 {
@@ -7933,9 +7978,9 @@ fn keep_shown() -> u8 {
 /// `VICTORY_KEEP_SHOWN=checked`, on unless the variable holds a number: as 1,
 /// except that a slot written with a texture of the same description placed
 /// elsewhere ([`Kin::Moved`]) goes on showing the old one only where both
-/// memories begin and end with the same bytes. `visible-mips` starts with
-/// this check and adds a narrow check for the sampled part of a delayed BC7
-/// rewrite.
+/// memories begin and end with the same bytes. `visible-mips` (default)
+/// also checks the previous view's levels when a delayed rewrite keeps
+/// those levels and may add finer ones.
 ///
 /// Why: "the same kind elsewhere" also matches a streamer reusing a slot for
 /// a different texture of the same size and format (e.g. an albedo where a
@@ -7949,7 +7994,7 @@ fn keep_checked() -> bool {
 
 fn keep_visible_mips() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").is_ok_and(|v| v.trim() == "visible-mips"))
+    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").map_or(true, |v| v.trim() == "visible-mips"))
 }
 
 static VISIBLE_MIPS_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -7959,13 +8004,21 @@ enum MipKeepStage {
     Mirror,
     Ahead(u32),
     After(u32),
+    OlderSubmissions { state: u32, after: u64 },
 }
 
 impl MipKeepStage {
     fn prior_state(self) -> Option<u32> {
         match self {
             Self::Mirror => None,
-            Self::Ahead(state) | Self::After(state) => Some(state),
+            Self::Ahead(state) | Self::After(state) | Self::OlderSubmissions { state, .. } => Some(state),
+        }
+    }
+
+    fn after(self) -> u64 {
+        match self {
+            Self::OlderSubmissions { after, .. } => after,
+            _ => 0,
         }
     }
 
@@ -7976,6 +8029,8 @@ impl MipKeepStage {
             (Self::After(_), false) => "show_after_keep_visible_mips",
             (Self::Ahead(_), true) => "show_ahead_reuse_visible_mips",
             (Self::After(_), true) => "show_after_reuse_visible_mips",
+            (Self::OlderSubmissions { .. }, false) => "older_submits_keep_visible_mips",
+            (Self::OlderSubmissions { .. }, true) => "older_submits_reuse_visible_mips",
         }
     }
 }
@@ -8000,6 +8055,10 @@ struct VisibleMipEvidence {
 }
 
 impl VisibleMipEvidence {
+    fn applies(&self, keys: [u64; 2], handle: u64, state: u32, present: u64, now: u64) -> bool {
+        self.keys == keys && self.handle == handle && self.state == state && self.live(present, now)
+    }
+
     fn live(&self, present: u64, now: u64) -> bool {
         // The V22 handlers ran 6–8 ms apart in the same present. Allow
         // half a frame at 30 FPS, never into another present.
@@ -8104,6 +8163,21 @@ fn moved_whole(old: &View, new: &View) -> bool {
 
 const MOVED_MIP_PREFIX_LIMIT: usize = 256 << 10;
 
+fn reserve_mip_read(bytes: usize) -> bool {
+    const BYTES_PER_PRESENT: usize = 8 << 20;
+    static USED: Mutex<(u64, usize)> = Mutex::new((0, 0));
+    let Ok(mut used) = USED.try_lock() else { return false };
+    let present = crate::queue::presented();
+    if used.0 != present {
+        *used = (present, 0);
+    }
+    if used.1 + bytes > BYTES_PER_PRESENT {
+        return false;
+    }
+    used.1 += bytes;
+    true
+}
+
 struct MovedMips<'a> {
     resource: &'a [u32; 14],
     layout: victory_formats::texture::Layout,
@@ -8131,22 +8205,22 @@ impl<'a> MovedMips<'a> {
         let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
             return None;
         };
-        if crate::resource::pc_format(from[0]) != DXGI_FORMAT_BC7_UNORM_SRGB.0 as u32
-            || from[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || from[6] != 0
-            || from[..10] != to[..10] || from[12..] != to[12..]
+        if from[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || from[6] != 0
+            || from[..4] != to[..4] || from[6..10] != to[6..10] || from[12..] != to[12..]
         {
             return None;
         }
         let first_mip = from[4];
-        let layout = crate::resource::moved_bc7_layout(resource)?;
+        let layout = crate::resource::moved_texture_layout(resource)?;
         let end = layout.desc.mips;
-        if first_mip < 2 || first_mip >= end || (from[5] != u32::MAX && from[5].checked_add(first_mip)? != end) {
+        let reaches_end = |first: u32, count: u32| first < end && (count == u32::MAX || first.checked_add(count) == Some(end));
+        if !reaches_end(first_mip, from[5]) || !reaches_end(to[4], to[5]) || to[4] > first_mip {
             return None;
         }
         let layout_from = crate::resource::read_from(&layout, first_mip);
         let prefix_bytes = usize::try_from(layout.bytes_from(layout_from)).ok()?;
         let visible_bytes = layout.mips[first_mip as usize..].iter()
-            .map(|mip| mip.width as usize * mip.height as usize * 16)
+            .map(|mip| mip.width as usize * mip.height as usize * layout.desc.element_bytes as usize)
             .sum::<usize>();
         let address = |desc: &[u32]| usize::try_from(u64::from(desc[10]) | u64::from(desc[11]) << 32).ok();
         let (old_address, new_address) = (address(from)?, address(to)?);
@@ -8190,6 +8264,10 @@ impl<'a> MovedMips<'a> {
         if !(self.prefix_bytes..=MOVED_MIP_PREFIX_LIMIT).contains(&bytes) {
             return None;
         }
+        if !reserve_mip_read(bytes + self.prefix_bytes) {
+            return None;
+        }
+        let _zone = victory_trace::tracy_zone!("Textures verify visible mip bytes");
         self.old_address.checked_add(bytes)?;
         let (old, new) = self.read_pair(bytes);
         let (old, new) = (old.as_ref()?.complete()?, new.as_ref()?.complete()?);
@@ -8200,7 +8278,7 @@ impl<'a> MovedMips<'a> {
             return None;
         }
         // Holds records staging bytes and can be set before the GPU copy
-        // completes. The digest is corroboration for this opt-in experiment,
+        // completes. The digest corroborates the old slot's staging bytes,
         // not a post-fence certificate of the texture on the GPU.
         if !std::sync::Arc::ptr_eq(&copy, &self.old_copy()?)
             || *copy.holds.try_lock().ok()? != Some((first, digest))
@@ -8230,7 +8308,7 @@ fn compare_moved_mips(
     let new_bytes = new_snapshot.as_ref().and_then(MipPrefixRead::complete);
     let prefix_equal = old_bytes.zip(new_bytes).map(|(old, new)| old == new);
     let visible_equal = old_bytes.zip(new_bytes)
-        .and_then(|(old, new)| compare_visible_bc7(layout, first_mip, old, new));
+        .and_then(|(old, new)| compare_visible_blocks(layout, first_mip, old, new));
 
     let copy = moved.old_copy();
     let old_kept_matches = copy.as_ref().map(|copy| copy.texture.as_raw() == kept.as_raw());
@@ -8288,16 +8366,16 @@ fn read_mip_prefix(address: usize, len: usize) -> MipPrefixRead {
     MipPrefixRead { bytes, amount: read }
 }
 
-/// Compare the BC7 blocks in the SRV's mip range, excluding tiling padding
+/// Compare the BC blocks in the SRV's mip range, excluding tiling padding
 /// and unrelated data that may share the prefix's mip tail.
 #[cfg(feature = "diagnostics")]
-fn compare_visible_bc7(
+fn compare_visible_blocks(
     layout: &victory_formats::texture::Layout, first: u32, old: &[u8], new: &[u8],
 ) -> Option<bool> {
     let mut old_linear = Vec::new();
     let mut new_linear = Vec::new();
     for (mip, level) in layout.mips.iter().enumerate().skip(first as usize) {
-        let row = level.width as usize * 16;
+        let row = level.width as usize * layout.desc.element_bytes as usize;
         let len = row * level.height as usize;
         old_linear.resize(len, 0);
         new_linear.resize(len, 0);
@@ -12451,6 +12529,46 @@ mod zero_alloc_tests {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn a_moved_bc1_view_can_keep_its_old_levels_during_an_upgrade() {
+        let resource = [3, 0, 0, 0, 512, 0, 512, 0xA_0001, 71, 1, 0, 0x105, 0, 0];
+        let mip_view = |at, first| {
+            let mut view = [0; 16];
+            view[0] = 71;
+            view[1] = D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32;
+            view[4] = first;
+            view[5] = u32::MAX;
+            view[10] = at;
+            View::Placed(false, resource, view)
+        };
+        let old = mip_view(0x10000, 3);
+        let upgrade = mip_view(0x20000, 2);
+        let comparison = MovedMips::new(&old, &upgrade).expect("same BC1 texture layout");
+        assert_eq!(comparison.first_mip, 3);
+        assert_eq!(comparison.layout.desc.element_bytes, 8);
+        assert!(MovedMips::new(&old, &mip_view(0x30000, 4)).is_none());
+    }
+
+    #[test]
+    fn older_submissions_only_reuse_the_current_mip_proof() {
+        let stage = MipKeepStage::OlderSubmissions { state: 7, after: 10 };
+        let proof = VisibleMipEvidence {
+            keys: [1, 2], handle: 3, state: 7, resource: 4, present: 6, checked_at: 20_000,
+            held: HeldMipMatch { serial: 5, base: 2, first: 2, bytes: 4096 },
+            first_mip: 2, prefix_bytes: 4096, visible_bytes: 2048,
+            old_address: 0x10000, new_address: 0x20000,
+        };
+        let state = stage.prior_state().unwrap();
+        assert_eq!(stage.after(), 10);
+        assert!(proof.applies([1, 2], 3, state, 6, 36_000));
+        assert!(!proof.applies([1, 8], 3, state, 6, 36_000));
+        assert!(!proof.applies([8, 2], 3, state, 6, 36_000));
+        assert!(!proof.applies([1, 2], 9, state, 6, 36_000));
+        assert!(!proof.applies([1, 2], 3, state + 1, 6, 36_000));
+        assert!(!proof.applies([1, 2], 3, state, 7, 36_000));
+        assert!(!proof.applies([1, 2], 3, state, 6, 36_001));
+    }
 
     #[test]
     fn stale_show_later_keeps_the_replacement_and_the_upload_key() {

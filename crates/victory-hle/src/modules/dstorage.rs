@@ -27,6 +27,7 @@ use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use victory_trace::tracy::streaming::{self, Count, Peak};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
@@ -39,6 +40,11 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod cache;
+mod disk_cache;
+
+pub fn use_decoded_cache(dir: std::path::PathBuf) {
+    disk_cache::open(dir);
+}
 
 /// `IDStorageFactoryX2`, the factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -204,9 +210,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let prompt_patch = prompt_patch::for_file(&kept, &file);
+    let disk_identity = if prompt_patch.is_none() { disk_cache::file_id(&file, &kept) } else { None };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone(), prompt_patch };
+    let file = File { files, path, name: kept.clone(), prompt_patch, disk_identity };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -421,6 +428,7 @@ pub use prompt_patch::install as install_playstation_prompts;
 struct File {
     files: Files,
     prompt_patch: Option<&'static prompt_patch::Patch>,
+    disk_identity: Option<disk_cache::Key>,
     /// The path the title opened it by, for what is said of a request of
     /// it that fails ([`source_path`]).
     name: String,
@@ -1455,6 +1463,10 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
+        if streaming::active() && let Some(submitted) = job.note.submitted {
+            let queued = started.saturating_duration_since(submitted);
+            streaming::peak(Peak::StorageQueueUs, queued.as_micros() as u64);
+        }
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
         // With `staging_next`, the staging goes back once the source is
@@ -2000,7 +2012,7 @@ impl Note {
 
     fn submitted(&mut self, request: &Request, early: bool) {
         self.early = early;
-        if trace() > 0 || stream_log::on() || stuck::on() {
+        if trace() > 0 || stream_log::on() || stuck::on() || streaming::active() {
             self.submitted = Some(std::time::Instant::now());
         }
         if trace() > 0 {
@@ -2421,6 +2433,7 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
 /// Reads, inflates and/or unpacks, and writes one request.
 /// `landed` is called once the source of a decoded read is read.
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+    let _zone = victory_trace::tracy_zone!("DirectStorage request");
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -2464,6 +2477,9 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     landed();
+    if request.options & MEMORY_SOURCE == 0 {
+        streaming::add(Count::FileDecodes, 1);
+    }
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
@@ -2474,17 +2490,20 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         source
     };
     let decode = |out: &mut [u8]| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let _zone = victory_trace::tracy_zone!("DirectStorage BCPack decode");
+            bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     };
-    if let cache::Access::Store(key) = access {
+    if let cache::Access::Store(admission) = access {
         let mut bytes = vec![0; size];
         let n = decode(&mut bytes)?;
         bytes.truncate(n);
         copy(&bytes)?;
-        cache::store(key, bytes);
+        cache::store(admission, bytes);
     } else {
         into_destination(request, size, decode)?;
     }
@@ -2501,6 +2520,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _zone = victory_trace::tracy_zone!("DirectStorage zlib inflate");
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2818,6 +2838,7 @@ fn read_into_owned(request: &Request, out: &mut Vec<u8>) -> Result<(), HRESULT> 
     read_into_buffer(request, ReadBuffer::Owned(out))
 }
 fn read_into_buffer(request: &Request, mut out: ReadBuffer<'_>) -> Result<(), HRESULT> {
+    let _zone = victory_trace::tracy_zone!("DirectStorage source read");
     if request.source.is_null() {
         return Err(E_INVALIDARG);
     }
@@ -2871,6 +2892,7 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let _zone = victory_trace::tracy_zone!("DirectStorage destination");
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -4340,6 +4362,64 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn decoded_disk_block_returns_after_a_ram_hit_and_ttl_expiry_in_a_new_process() {
+        const CHILD_ROOT: &str = "VICTORY_TEST_DECODED_CACHE_ROOT";
+        const CHILD_READ: &str = "VICTORY_TEST_DECODED_CACHE_READ";
+        if let Some(root) = std::env::var_os(CHILD_ROOT).map(std::path::PathBuf::from) {
+            with_test_tables();
+            use_decoded_cache(root.join("cache"));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !disk_cache::writable() {
+                assert!(std::time::Instant::now() < deadline, "disk cache not ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let file = open(&root.join("packed.bin"));
+            let decode = || {
+                let mut out = [0; 16];
+                let mut source_read = false;
+                let request = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 0, BC4_STREAM.len());
+                execute(&request, || source_read = true).unwrap();
+                assert_eq!(out, bc4_blocks());
+                source_read
+            };
+            if std::env::var_os(CHILD_READ).is_some_and(|v| v == "1") {
+                assert!(!decode());
+                assert_eq!(disk_cache::activity(), (1, 0));
+                assert!(!decode());
+                assert_eq!(disk_cache::activity(), (1, 0), "the second read stayed in RAM");
+                std::thread::sleep(Duration::from_millis(1100));
+                assert!(!decode());
+                assert_eq!(disk_cache::activity(), (2, 0), "the expired block came back from disk");
+            } else {
+                assert!(decode());
+                while disk_cache::activity().1 == 0 {
+                    assert!(std::time::Instant::now() < deadline, "decoded block was not published");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("cache")).unwrap();
+        std::fs::write(dir.path().join("packed.bin"), BC4_STREAM).unwrap();
+        for read in ["0", "1"] {
+            let name = concat!(module_path!(), "::decoded_disk_block_returns_after_a_ram_hit_and_ttl_expiry_in_a_new_process");
+            let name = name.split_once("::").unwrap().1;
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD_ROOT, dir.path())
+                .env(CHILD_READ, read)
+                .env("VICTORY_DSTORAGE_CACHE_MB", "1")
+                .env("VICTORY_DSTORAGE_CACHE_DISK_MB", "1")
+                .env("VICTORY_DSTORAGE_CACHE_TTL_SECONDS", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+        }
     }
 
     /// One synthetic BC2 block: zero predictor/residuals, explicit alpha 8,

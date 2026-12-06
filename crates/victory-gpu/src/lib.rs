@@ -206,6 +206,8 @@ mod pairmiss;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub mod streamed;
+#[cfg(windows)]
 mod tilepool;
 #[cfg(windows)]
 mod tiles;

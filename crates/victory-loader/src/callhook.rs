@@ -96,6 +96,13 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
         bail!("hook thunk too large");
     }
     let page = crate::tls::near(near_to, 0)?;
+    // SAFETY: a fresh writable page from tls::near.
+    unsafe { publish_thunk(page, code) }
+}
+
+/// # Safety
+/// The caller owns a writable 4 KiB page and the code fits in it.
+unsafe fn publish_thunk(page: *mut u8, code: &[u8]) -> Result<usize> {
     // SAFETY: a fresh writable page of ours, 4096 bytes.
     unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
     let mut old = 0;
@@ -162,6 +169,22 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
 /// `entry` is mapped title code that no thread runs yet, and no code jumps
 /// into the middle of the prologue.
 pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    // SAFETY: the caller supplies the dormant mapped entry and exact prologue.
+    unsafe { hook_entry_impl(entry, prologue, before, false) }
+}
+
+/// As [`hook_entry`], where the prologue ends in a single RIP-relative
+/// operand with its displacement in the final four bytes.
+///
+/// # Safety
+/// The caller guarantees the same entry conditions as [`hook_entry`], and
+/// that precisely the final four bytes need relocation.
+pub unsafe fn hook_entry_rip_relative(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    // SAFETY: the caller supplies the dormant entry and displacement layout.
+    unsafe { hook_entry_impl(entry, prologue, before, true) }
+}
+
+unsafe fn hook_entry_impl(entry: usize, prologue: &[u8], before: Before, relative: bool) -> Result<()> {
     if prologue.len() < 5 {
         bail!("a prologue of {} bytes has no room for a jump", prologue.len());
     }
@@ -170,7 +193,21 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     if found != prologue {
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
-    let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let resume = entry + prologue.len();
+    let mut code = before_thunk(before as usize, prologue, resume);
+    let thunk = if relative {
+        let page = crate::tls::near(entry, 0)?;
+        // The moved prologue is right before the 14-byte jump to resume.
+        let end = code.len() - 14;
+        let tail = &mut code[end - 4..end];
+        let original = i32::from_le_bytes(tail.try_into()?);
+        let target = resume.wrapping_add_signed(original as isize);
+        tail.copy_from_slice(&rel32(page as usize + end, target)?);
+        // SAFETY: a fresh writable near page, and the thunk is under a page.
+        unsafe { publish_thunk(page, &code)? }
+    } else {
+        place(entry, &code)?
+    };
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -274,6 +311,24 @@ mod tests {
         code[0] = 0xE9;
         assert!(!is_call_to(&code, site, target));
         assert!(!is_call_to(&code[..4], site, target));
+    }
+
+    #[test]
+    fn a_relocated_entry_loads_from_the_original_rip_relative_address() {
+        unsafe extern "C" fn no_op(_regs: *mut Regs) {}
+
+        // mov rax, [rip + 1]; ret; dq value
+        let prologue = [0x48, 0x8B, 0x05, 0x01, 0, 0, 0];
+        let value = 0x0123_4567_89AB_CDEFu64;
+        let mut code = prologue.to_vec();
+        code.push(0xC3);
+        code.extend(value.to_le_bytes());
+        let entry = code_page(no_op as *const () as usize, &code);
+        // SAFETY: this test owns a dormant page with this exact instruction.
+        unsafe { hook_entry_rip_relative(entry, &prologue, no_op) }.unwrap();
+        // SAFETY: entry is the live function with the ABI above.
+        let read: extern "C" fn() -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(read(), value);
     }
 
     #[test]

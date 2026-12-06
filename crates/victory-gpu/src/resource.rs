@@ -6004,28 +6004,24 @@ pub(crate) fn try_placed_copy(address: u64, desc: &[u32; 14]) -> Option<std::syn
     made.as_ref().map(|(copy, _)| std::sync::Arc::clone(copy))
 }
 
-/// The console layout of the BC7 texture shape measured by the descriptor
-/// history probe and tested by the visible-mip keep experiment.
+/// A placed 2D block-compressed texture whose visible levels can be compared
+/// by their tiled prefix. Planes, arrays and address-dependent layouts use
+/// the normal descriptor transition.
 #[cfg(windows)]
-pub(crate) fn moved_bc7_layout(words: &[u32; 14]) -> Option<texture::Layout> {
+pub(crate) fn moved_texture_layout(words: &[u32; 14]) -> Option<texture::Layout> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB,
-    };
 
     // SAFETY: the placement record holds 56 bytes of ResourceDesc.
     let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 || desc.width != 512 || desc.height != 1024
-        || desc.depth_or_array_size != 1 || desc.mip_levels != 8 || desc.sample_count > 1
-        || ![DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_BC7_UNORM_SRGB]
-            .iter().any(|format| format.0 as u32 == pc_format(desc.format))
+    if desc.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32
+        || desc.depth_or_array_size != 1 || desc.sample_count > 1
     {
         return None;
     }
     let placement = texture_layout(&desc)?;
     let [plane] = placement.planes.as_slice() else { return None };
     let layout = &plane.layout;
-    (layout.slices == 1 && layout.mips.len() == 8 && !layout.desc.swizzle.xor()).then(|| layout.clone())
+    (layout.slices == 1 && layout.desc.block == 4 && !layout.desc.swizzle.xor()).then(|| layout.clone())
 }
 
 /// From which level on the title texture's host copy was filled, and from

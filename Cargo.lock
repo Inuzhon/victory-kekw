@@ -835,6 +835,7 @@ dependencies = [
  "victory-loader",
  "victory-mods",
  "victory-pe",
+ "victory-trace",
  "windows",
  "windows-core",
  "windows-sys",

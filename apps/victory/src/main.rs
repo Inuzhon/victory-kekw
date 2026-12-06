@@ -13,6 +13,8 @@ mod run;
 mod shader;
 #[cfg(windows)]
 mod shader_usage;
+#[cfg(windows)]
+mod streaming_hooks;
 mod translate;
 #[cfg(windows)]
 mod warm;

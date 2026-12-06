@@ -592,6 +592,12 @@ pub fn run(
         None => images,
     };
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute {
+        match cfg.cache_subdir("dstorage-v1").and_then(|dir| Ok(std::path::absolute(dir)?)) {
+            Ok(dir) => victory_hle::modules::dstorage::use_decoded_cache(dir),
+            Err(error) => eprintln!("dstorage       running without a decoded disk cache: {error:#}"),
+        }
+    }
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -727,6 +733,10 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Install while the title is still dormant. Bind-only runs verify the
+    // exact retail image and its entry bytes without calling the title.
+    // SAFETY: nothing of this mapped title has run yet.
+    unsafe { crate::streaming_hooks::install(&image, hash.as_str()) };
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
     // slots, so a round of the heaps' records reads those slots and no others
