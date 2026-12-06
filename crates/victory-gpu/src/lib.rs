@@ -103,6 +103,15 @@ pub fn settings_pad_mode() -> SettingsPadMode {
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Request a display mode on the title window's own Win32 thread.
+#[cfg(windows)]
+pub const SETTINGS_DISPLAY_MODE_MESSAGE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x156;
+
+/// A hooked title window publishes its mode here. 1 = windowed, 2 = fitted
+/// borderless, 3 = stretched borderless and 0 = unsupported.
+#[cfg(windows)]
+pub const SETTINGS_DISPLAY_MODE_PROP: *const u16 = windows_sys::w!("victory.settings.display-mode");
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

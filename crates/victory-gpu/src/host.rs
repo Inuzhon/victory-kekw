@@ -17521,7 +17521,7 @@ impl Host {
             showing.next("the frame meter");
             panel::check_flush_keys();
             p.advisor.frame();
-            p.menu.frame();
+            p.menu.frame(p.hwnd);
             p.meter.frame(p.hwnd, shown.0, retry, (width, height), &mut p.panel);
             showing.end();
             #[cfg(feature = "diagnostics")]

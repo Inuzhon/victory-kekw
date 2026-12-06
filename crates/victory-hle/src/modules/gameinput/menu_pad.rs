@@ -2,10 +2,10 @@
 use std::time::{Duration, Instant};
 use victory_gpu::SettingsPadMode;
 
-use super::{A, B, DOWN, LEFT, LEFT_STICK, PadState, RIGHT, RIGHT_STICK, UP};
+use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP};
 
 const STICKS: u32 = LEFT_STICK | RIGHT_STICK;
-const NAVIGATION: u32 = UP | DOWN | LEFT | RIGHT | A | B;
+const NAVIGATION: u32 = UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER | A | B;
 const CHORD_WINDOW: Duration = Duration::from_millis(250);
 const TOGGLE: u16 = 0x70; // VK_F1
 
@@ -83,6 +83,8 @@ impl MenuPad {
                 DOWN => Some(0x28),  // VK_DOWN
                 LEFT => Some(0x25),  // VK_LEFT
                 RIGHT => Some(0x27), // VK_RIGHT
+                LEFT_SHOULDER => Some(u16::from(b'Q')),
+                RIGHT_SHOULDER => Some(u16::from(b'E')),
                 A => Some(0x0d),     // VK_RETURN
                 B => Some(0x1b),     // VK_ESCAPE
                 _ => None,

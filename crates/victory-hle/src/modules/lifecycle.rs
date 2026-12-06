@@ -249,7 +249,7 @@ fn fullscreen_box(
     ((screen_w - w) / 2, (screen_h - h) / 2, w, h)
 }
 
-fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
+fn spawn_backdrop(hwnd: HWND, screen: RECT) {
     use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     static CLASS: std::sync::Once = std::sync::Once::new();
@@ -279,10 +279,10 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
             CLASS_NAME,
             w!(""),
             wm::WS_POPUP | wm::WS_DISABLED,
-            0,
-            0,
-            screen_w,
-            screen_h,
+            screen.left,
+            screen.top,
+            screen.right - screen.left,
+            screen.bottom - screen.top,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             GetModuleHandleW(std::ptr::null()),
@@ -293,10 +293,10 @@ fn spawn_backdrop(hwnd: HWND, screen_w: i32, screen_h: i32) {
             wm::SetWindowPos(
                 backdrop,
                 hwnd,
-                0,
-                0,
-                screen_w,
-                screen_h,
+                screen.left,
+                screen.top,
+                screen.right - screen.left,
+                screen.bottom - screen.top,
                 wm::SWP_NOACTIVATE | wm::SWP_SHOWWINDOW,
             );
         }
@@ -326,12 +326,8 @@ fn fullscreen(hwnd: HWND, orig_w: i32, orig_h: i32) {
             .as_deref()
             .and_then(parse_window_limit)
             .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
-        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height });
-        let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
-        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
-            spawn_backdrop(hwnd, sw, sh);
-        }
+        let screen = RECT { left: 0, top: 0, right: sw, bottom: sh };
+        let (x, y, width, height) = place_borderless(hwnd, screen, (cw, ch), stretch);
         tracing::info!(
             screen = ?(sw, sh),
             content = ?(cw, ch),
@@ -357,6 +353,7 @@ struct Windowed {
     style: u32,
     ex: u32,
     rect: RECT,
+    client: (i32, i32),
 }
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
@@ -365,45 +362,52 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 ///
 /// # Safety
 /// `hwnd` is a window of this thread.
-unsafe fn enter_borderless(hwnd: HWND, area: RECT) {
+unsafe fn enter_borderless(hwnd: HWND, area: RECT, client: (i32, i32)) {
     // SAFETY: the caller's window; local out-parameters.
     unsafe {
-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
-        let mut rect = RECT::default();
-        wm::GetWindowRect(hwnd, &mut rect);
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed { window: hwnd as usize, style, ex, rect });
-        let (style, ex) = borderless_style(style, ex);
-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
+        let original = {
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) {
+                None
+            } else {
+                let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+                let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+                let mut rect = RECT::default();
+                wm::GetWindowRect(hwnd, &mut rect);
+                *windowed = Some(Windowed { window: hwnd as usize, style, ex, rect, client });
+                Some((style, ex))
+            }
+        };
+        if let Some((style, ex)) = original {
+            let (style, ex) = borderless_style(style, ex);
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex as i32);
+        }
         wm::SetWindowPos(hwnd, std::ptr::null_mut(), area.left, area.top, area.right - area.left, area.bottom - area.top,
             wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
     }
 }
 
-/// Alt+Enter: borderless over the window's monitor, or back to the style and
-/// rectangle it had. The swap chain keeps its size (the title's render
-/// size); the system scales it to the window. Exclusive full screen is not used.
-/// Going back also removes the black backdrop `VICTORY_FULLSCREEN` may have
-/// put behind an aspect-fitted window.
-fn toggle_fullscreen(hwnd: HWND) {
+/// Change the window on its Win32 thread. The swap chain keeps the title's
+/// render size. Returning to windowed mode also removes any backdrop.
+fn set_display_mode(hwnd: HWND, mode: usize) {
     use windows_sys::Win32::Graphics::Gdi as gdi;
     // SAFETY: runs on the window's thread; local structures.
     unsafe {
-        let saved = {
-            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
-            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) { windowed.take() } else { None }
-        };
-        if let Some(saved) = saved {
-            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
-            if !backdrop.is_null() {
-                wm::DestroyWindow(backdrop);
+        if mode == 1 {
+            let saved = {
+                let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+                if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) { windowed.take() } else { None }
+            };
+            if let Some(saved) = saved {
+                remove_backdrop(hwnd);
+                wm::SetWindowLongW(hwnd, wm::GWL_STYLE, saved.style as i32);
+                wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex as i32);
+                let r = saved.rect;
+                wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                    wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
             }
-            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, saved.style as i32);
-            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, saved.ex as i32);
-            let r = saved.rect;
-            wm::SetWindowPos(hwnd, std::ptr::null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
-                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            wm::SetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP, 1_usize as HWND);
             return;
         }
         let mut info: gdi::MONITORINFO = std::mem::zeroed();
@@ -412,8 +416,48 @@ fn toggle_fullscreen(hwnd: HWND) {
         if monitor.is_null() || gdi::GetMonitorInfoW(monitor, &mut info) == 0 {
             return;
         }
-        enter_borderless(hwnd, info.rcMonitor);
+        let saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .filter(|w| w.window == hwnd as usize).map(|w| w.client);
+        let client = saved.unwrap_or_else(|| {
+            let mut rect = RECT::default();
+            wm::GetClientRect(hwnd, &mut rect);
+            (rect.right - rect.left, rect.bottom - rect.top)
+        });
+        place_borderless(hwnd, info.rcMonitor, client, mode == 3);
     }
+}
+
+fn place_borderless(hwnd: HWND, screen: RECT, (cw, ch): (i32, i32), stretch: bool) -> (i32, i32, i32, i32) {
+    let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
+    let (x, y, width, height) = fullscreen_box(sw, sh, cw, ch, stretch);
+    let (x, y) = (x + screen.left, y + screen.top);
+    // SAFETY: this runs inside the creation hook or the procedure on the window's thread.
+    unsafe {
+        remove_backdrop(hwnd);
+        enter_borderless(hwnd, RECT { left: x, top: y, right: x + width, bottom: y + height }, (cw, ch));
+        let bars = std::env::var_os("VICTORY_FULLSCREEN_BARS").is_none_or(|v| v != "0");
+        if bars && cw >= 320 && ch >= 200 && (width < sw || height < sh) {
+            spawn_backdrop(hwnd, screen);
+        }
+        wm::SetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP, (if stretch { 3_usize } else { 2_usize }) as HWND);
+    }
+    (x, y, width, height)
+}
+
+fn remove_backdrop(hwnd: HWND) {
+    // SAFETY: this belongs to the title window and is destroyed on its owner thread.
+    unsafe {
+        let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
+        if !backdrop.is_null() {
+            wm::DestroyWindow(backdrop);
+        }
+    }
+}
+
+fn toggle_fullscreen(hwnd: HWND) {
+    // SAFETY: query on the window receiving Alt+Enter.
+    let mode = unsafe { wm::GetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP) } as usize;
+    set_display_mode(hwnd, if mode > 1 { 1 } else { 3 });
 }
 
 /// Alt+Enter as the window procedure sees it: the key's down, up or
@@ -726,6 +770,7 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         if wm::GetParent(hwnd).is_null() && !offscreen() {
+            wm::SetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP, 1_usize as HWND);
             fullscreen(hwnd, orig_w, orig_h);
             english_input();
             super::icon::start(hwnd);
@@ -1036,6 +1081,13 @@ extern "system" fn window_proc(
     // Alt+Enter toggles borderless full screen; the title does not see it,
     // and the system's own switch to exclusive full screen is off
     // (`DXGI_MWA_NO_ALT_ENTER` on every swap chain the host makes).
+    if message == victory_gpu::SETTINGS_DISPLAY_MODE_MESSAGE {
+        // SAFETY: only the hooked top-level title window exposes the mode property.
+        if (1..=3).contains(&wparam) && !unsafe { wm::GetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP) }.is_null() {
+            set_display_mode(hwnd, wparam);
+        }
+        return 0;
+    }
     if is_alt_enter(message, wparam, lparam) {
         // Not on key repeat (bit 30), and only for a top-level window.
         // SAFETY: a plain query on the window of this call.
@@ -1072,9 +1124,11 @@ extern "system" fn window_proc(
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
-            let backdrop = wm::RemovePropW(hwnd, BACKDROP_PROP);
-            if !backdrop.is_null() {
-                wm::DestroyWindow(backdrop);
+            remove_backdrop(hwnd);
+            wm::RemovePropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP);
+            let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+            if windowed.as_ref().is_some_and(|w| w.window == hwnd as usize) {
+                *windowed = None;
             }
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
@@ -1862,6 +1916,24 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+
+            let mode = || wm::GetPropW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_PROP) as usize;
+            if mode() != 0 {
+                let display = |state| wm::SendMessageW(hwnd, victory_gpu::SETTINGS_DISPLAY_MODE_MESSAGE, state, 0);
+                display(1);
+                let mut before = RECT::default();
+                wm::GetWindowRect(hwnd, &mut before);
+                display(2);
+                assert_eq!(mode(), 2);
+                display(3);
+                assert_eq!(mode(), 3);
+                display(1);
+                assert_eq!(mode(), 1);
+                let mut restored = RECT::default();
+                wm::GetWindowRect(hwnd, &mut restored);
+                let bounds = |r: RECT| (r.left, r.top, r.right, r.bottom);
+                assert_eq!(bounds(before), bounds(restored));
+            }
             wm::DestroyWindow(hwnd);
         }
     }
