@@ -70,6 +70,16 @@ struct Setting {
     current: [u8; 4100],
 }
 
+impl Setting {
+    fn application_override(&self) -> bool {
+        self.location == CURRENT_PROFILE && self.current_predefined == 0
+    }
+
+    fn bytes(&self) -> u32 {
+        u32::from_ne_bytes(self.current[..4].try_into().expect("DWORD size"))
+    }
+}
+
 const _: () = assert!(size_of::<Profile>() == 4116);
 const _: () = assert!(size_of::<Application>() == 12296);
 const _: () = assert!(size_of::<Setting>() == 12320);
@@ -303,7 +313,7 @@ pub(crate) fn run(mb: Option<u32>, remove: bool) -> Result<()> {
         };
         drs.set_heap(profile, mib)?;
     } else if let Some(profile) = profile
-        && drs.heap(profile)?.is_some_and(|s| s.location == CURRENT_PROFILE && s.current_predefined == 0)
+        && drs.heap(profile)?.is_some_and(|s| s.application_override())
     {
         // SAFETY: only the application-specific override in this session is removed.
         checked(unsafe { (drs.api.delete_setting)(drs.session, profile, HEAP) }, "NvAPI_DRS_DeleteProfileSetting")?;
@@ -314,26 +324,34 @@ pub(crate) fn run(mb: Option<u32>, remove: bool) -> Result<()> {
     checked(unsafe { (drs.api.save_settings)(drs.session) }, "NvAPI_DRS_SaveSettings")?;
     drop(drs);
     let drs = Drs::open()?;
-    show(&drs, exe, drs.app_profile(&name)?)?;
+    let profile = drs.app_profile(&name)?;
+    let applied = match profile {
+        Some(profile) => drs.heap(profile)?.filter(|s| s.application_override()).map(|s| s.bytes()),
+        None => None,
+    };
+    if applied != mb.map(|mib| mib * MIB) {
+        bail!("The NVIDIA driver did not persist the requested shader heap override for {exe}.");
+    }
+    show(&drs, exe, profile)?;
     println!("The setting applies the next time {exe} starts.");
     Ok(())
 }
 
 fn show(drs: &Drs, exe: &str, profile: Option<Handle>) -> Result<()> {
-    let setting = match profile {
-        Some(profile) => match drs.heap(profile)? {
-            Some(value) => Some(value),
-            None => drs.heap(drs.global_profile()?)?,
-        },
-        None => drs.heap(drs.global_profile()?)?,
+    let application = match profile {
+        Some(profile) => drs.heap(profile)?,
+        None => None,
+    };
+    let (setting, scope) = match application {
+        Some(value) if value.location == CURRENT_PROFILE => (Some(value), "application profile"),
+        Some(value) => (Some(value), "inherited"),
+        None => (drs.heap(drs.global_profile()?)?, "inherited"),
     };
     match setting {
         Some(value) => {
-            let bytes = u32::from_ne_bytes(value.current[..4].try_into().expect("DWORD size"));
-            let scope = if profile.is_some() && value.location == CURRENT_PROFILE { "application profile" } else { "inherited" };
-            println!("{exe}: NVIDIA shader heap {} MiB ({scope})", bytes / MIB);
+            println!("{exe}: NVIDIA shader heap {} MiB ({scope})", value.bytes() / MIB);
         }
-        None => println!("{exe}: NVIDIA shader heap uses the driver default (512 MiB)"),
+        None => println!("{exe}: NVIDIA shader heap uses the driver default"),
     }
     Ok(())
 }
