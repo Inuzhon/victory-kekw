@@ -3851,35 +3851,25 @@ pub fn trim_spare_chunks() -> u64 {
     bytes
 }
 
-/// Every spare no list holds, at once: the scratch chunks and the pooled copy sources
-/// ([`UPLOAD_SPARE`]), whatever [`keeps_under_pressure`] would keep. For an upload buffer
-/// refused for want of memory ([`Host::upload_buffer`]): those spares are upload and shared
-/// buffers in the same budget, the PC's memory the card may use, which can run out while the
-/// PC still has memory free. The bytes freed.
+/// Drain both idle scratch pools and the pooled copy sources ([`UPLOAD_SPARE`])
+/// after an upload allocation runs out of memory. Shared scratch also uses the
+/// PC memory budget available to the card. Drop the resources outside the locks
+/// and count the bytes released before retrying the allocation.
 fn free_all_spares() -> u64 {
-    let chunks: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = chunks.len() as u64;
-    let mut bytes: u64 = chunks.iter().map(|(_, s)| *s).sum();
+    let chunks = [&SPARE, &SPARE_SHARED].map(|pool| {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0)
+    });
+    let count = chunks.iter().map(|pool| pool.len() as u64).sum();
+    let mut bytes: u64 = chunks.iter().flatten().map(|(_, size)| *size).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    let mut uploads = Vec::new();
-    for spare in &UPLOAD_SPARE {
-        let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
-        bytes += spare.bytes;
-        spare.bytes = 0;
-        spare.low = 0;
-        uploads.extend(std::mem::take(&mut spare.kept));
-    }
-    // Freed outside the locks.
     drop(chunks);
-    drop(uploads);
+    for spare in &UPLOAD_SPARE {
+        let uploads = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(0);
+        bytes += uploads.iter().map(|(_, size)| *size).sum::<u64>();
+    }
     bytes
 }
 

@@ -5337,43 +5337,30 @@ mod piece_tests {
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
-#[cfg(test)]
-fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+fn stale_pages_in_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     let lo = (a / PAGE).max(base);
     let hi = e.div_ceil(PAGE).min(base + copied.len());
     if lo >= hi {
         return Vec::new();
     }
-    // `written`: by page, each once.
-    let mut wi = written.partition_point(|&(p, _)| p < lo);
-    let mut out = Vec::new();
-    for page in lo..hi {
-        let at = copied[page - base];
+    // Both sides are ordered by page. Skip records below the range once
+    // and advance the journal cursor as we walk the copy's stamps.
+    let mut written = &written[written.partition_point(|&(page, _)| page < lo)..];
+    let mut stale = Vec::new();
+    for (page, stamp) in (lo..hi).zip(&copied[lo - base..hi - base]) {
+        let at = stamp.load(Ordering::Acquire);
         if at == 0 {
-            out.push(page);
+            stale.push(page);
             continue;
         }
-        while wi < written.len() && written[wi].0 < page {
-            wi += 1;
+        while written.first().is_some_and(|&(written_page, _)| written_page < page) {
+            written = &written[1..];
         }
-        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
-            out.push(page);
+        if written.first().is_some_and(|&(written_page, epoch)| written_page == page && epoch > at) {
+            stale.push(page);
         }
     }
-    out
-}
-
-fn stale_pages_in_atomic(base: usize, copied: &[AtomicU64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base).map(|a| a.load(Ordering::Acquire)) {
-            None => false,
-            Some(0) => true,
-            Some(at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    stale
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -5541,19 +5528,19 @@ mod stale_tests {
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
         let base = 0x100;
-        let copied = [5, 0, 5, 5];
+        let copied = [5, 0, 5, 5].map(AtomicU64::new);
         let at = |page: usize| page * PAGE;
         // Page 0x101 was never taken; page 0x102 was written after it was
         // taken, page 0x103 before.
         let written = [(0x102, 6), (0x103, 4)];
-        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+        assert_eq!(stale_pages_in_atomic(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
         // Part of a page counts as the page; pages outside the copy do not.
-        assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
-        assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        assert_eq!(stale_pages_in_atomic(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
+        assert!(stale_pages_in_atomic(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
         // Cursor skips entries below `lo`, gaps between written pages, and entries past `hi`.
-        let copied6 = [5, 5, 0, 5, 5, 5];
-        let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
-        assert_eq!(stale_pages_in(base, &copied6, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
+        let copied6 = [5, 5, 0, 5, 5, 5].map(AtomicU64::new);
+        let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x101, 5), (0x102, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
+        assert_eq!(stale_pages_in_atomic(base, &copied6, at(0x0ff), at(0x110), &sparse), [0x102, 0x103, 0x105]);
     }
 }
 
@@ -8765,7 +8752,7 @@ mod land_tests {
             });
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    let mut runs = usize::MAX;
+                    let mut runs = i64::MAX as usize;
                     assert!(!shadow.merge_under_writes(title, LEN, &mut runs));
                     // Sent up, as the preparing of a submission would: noted
                     // with a number behind the fetches'.
