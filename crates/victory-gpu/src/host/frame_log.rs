@@ -16,6 +16,7 @@ impl FrameLog {
         let path = std::env::var_os("VICTORY_BENCH_CSV")?;
         let path = Path::new(&path);
         Self::create(path, now, drawn)
+            .inspect(|_| crate::pipeline::route::frame_log_started())
             .inspect_err(|error| {
                 tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
             })

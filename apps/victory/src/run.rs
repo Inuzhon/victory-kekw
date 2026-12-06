@@ -865,9 +865,10 @@ pub fn run(
     let mcp = start_mcp(&hash, console, &cfg);
     // SAFETY: the title has not run. This Arc keeps the mapped image alive
     // until the session guard has shut down, including on join/spawn failure.
-    let _mods = unsafe { victory_mods::Session::start_with_mcp(
+    let _mods = unsafe { victory_mods::Session::start_with_pose_observer(
         image.base(), image.info().size_of_image as usize, &hash,
         mcp.as_ref().map(victory_mcp::Bridge::game_tick),
+        victory_gpu::pipeline::route::observer(),
     ) }
         .unwrap_or_else(|error| {
             eprintln!("VIctory mods: {error:#}. Starting the game without Palmhook.");

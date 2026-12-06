@@ -9,23 +9,29 @@ use anyhow::{Result, ensure};
 use palmhook::companion::{Host, Mod, Tick};
 use palmhook::{EntityRef, Native, NativeContext, NativeError, Vector3};
 use palmhook_host::{CompanionSource, abi};
+use crate::PoseObserver;
 use victory_mcp::{
     GameTick, PlayerCommand, PlayerPose, PlayerReply, StartPermit, TeleportReport, TeleportState,
     TeleportTarget, ToolError, ToolResult,
 };
 
-static GAME_TICK: OnceLock<Arc<GameTick>> = OnceLock::new();
+struct TickClients {
+    mcp: Option<Arc<GameTick>>,
+    observer: Option<PoseObserver>,
+}
+
+static CLIENTS: OnceLock<TickClients> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCAL_MOVE_TIMEOUT: Duration = Duration::from_secs(8);
 
-pub(super) fn source(tick: Arc<GameTick>) -> Result<CompanionSource> {
-    ensure!(GAME_TICK.set(tick).is_ok(), "the MCP companion is already registered");
+pub(super) fn source(mcp: Option<Arc<GameTick>>, observer: Option<PoseObserver>) -> Result<CompanionSource> {
+    ensure!(CLIENTS.set(TickClients { mcp, observer }).is_ok(), "the built-in tick companion is already registered");
     Ok(CompanionSource::InitV2(init))
 }
 
 pub(super) fn installed() {
-    if INITIALIZED.load(Ordering::Acquire) && let Some(tick) = GAME_TICK.get() {
+    if INITIALIZED.load(Ordering::Acquire) && let Some(tick) = CLIENTS.get().and_then(|clients| clients.mcp.as_ref()) {
         tick.hook_installed();
     }
 }
@@ -51,11 +57,22 @@ struct Teleport {
 #[derive(Default)]
 struct Mcp {
     teleport: Option<Teleport>,
+    next_pose_sample: Option<Instant>,
 }
 
 impl Mod for Mcp {
     fn tick(&mut self, game: &mut NativeContext<'_>, host: &Host, tick: Tick) {
-        if let Some(queue) = GAME_TICK.get() {
+        let Some(clients) = CLIENTS.get() else { return };
+        if let Some(observer) = clients.observer {
+            let now = Instant::now();
+            if self.next_pose_sample.is_none_or(|next| now >= next) {
+                self.next_pose_sample = Some(now + Duration::from_millis(100));
+                if let Ok(pose) = live_pose(game, tick.game_timer) {
+                    observer(pose.position, pose.heading_degrees, pose.game_time_ms);
+                }
+            }
+        }
+        if let Some(queue) = &clients.mcp {
             if let Some(teleport) = &mut self.teleport {
                 if teleport.report.state.pending() {
                     let state = teleport.progress(game, tick.game_timer)
@@ -198,6 +215,18 @@ fn local_player(game: &mut NativeContext<'_>) -> ToolResult<EntityRef> {
         return Err(ToolError::new("player_unavailable", "The local player does not exist on this game tick."));
     }
     Ok(player)
+}
+
+fn live_pose(game: &mut NativeContext<'_>, game_time_ms: u32) -> ToolResult<PlayerPose> {
+    let player = game.get_player_index().map_err(native_error)?;
+    if player < 0 || !game.is_player_playing(player).map_err(native_error)?
+        || !game.predicate(Native::IsScreenFadedIn).map_err(native_error)?
+        || game.predicate(Native::IsCinematicCamRendering).map_err(native_error)?
+    {
+        return Err(ToolError::new("player_not_ready", "The player is outside live gameplay."));
+    }
+    let ped = local_player(game)?;
+    pose(game, ped, game_time_ms)
 }
 
 fn pose(game: &mut NativeContext<'_>, player: EntityRef, game_time_ms: u32) -> ToolResult<PlayerPose> {

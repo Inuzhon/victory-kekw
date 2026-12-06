@@ -428,7 +428,10 @@ impl Pending {
                         (None, false)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                let ready = built.is_some();
+                if settle(&self.made, built, deferred) {
+                    super::route::finished(&self.key, ready);
+                } else if self.made.get().is_none() {
                     self.defer(driver_oom);
                 }
             }
@@ -636,6 +639,7 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let usage = p.usage.get_or_init(|| {
+        super::route::first_use(&p.key, p.made.get().is_some_and(Option::is_some), p.left_out.is_some());
         // A still-pending pipeline was requested by the title too. Prewarm it
         // on the next launch, even if this run never got to use it.
         if p.left_out.is_none() {
@@ -685,6 +689,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// on meanwhile.
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let usage = p.usage.get_or_init(|| {
+        super::route::first_use(&p.key, p.made.get().is_some_and(Option::is_some), p.left_out.is_some());
         if p.left_out.is_none() {
             super::library::note_used(&p.key);
         }
@@ -857,7 +862,7 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
+    if !(prefetch_on() && super::library::wanted_early(&p.key)) && !super::route::wants(&p.key) {
         return Arc::new(p);
     }
     let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
@@ -902,7 +907,20 @@ fn prefetch() {
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
     prefetch();
+    super::route::start();
     early_start(p);
+}
+
+pub(super) fn prefetch_route(p: Pending) -> bool {
+    if p.left_out.is_some() || p.shaders.is_empty() || !super::route::wants(&p.key) {
+        return false;
+    }
+    let p = adopt(p);
+    if p.usage.get().is_some() || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    start(&p, EARLY);
+    true
 }
 
 fn early_start(p: &Arc<Pending>) {

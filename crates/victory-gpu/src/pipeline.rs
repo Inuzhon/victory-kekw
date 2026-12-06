@@ -1291,6 +1291,8 @@ pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+pub mod route;
+#[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) mod refused;

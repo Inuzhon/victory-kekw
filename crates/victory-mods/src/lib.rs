@@ -9,4 +9,4 @@ mod mcp;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
-pub use runtime::{Session, active};
+pub use runtime::{PoseObserver, Session, active};

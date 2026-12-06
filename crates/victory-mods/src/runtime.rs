@@ -25,6 +25,10 @@ pub fn active() -> bool {
 type ReadInput = unsafe extern "C" fn(*mut input::VictoryInputV1) -> i32;
 type BindInput = unsafe extern "C" fn(Option<ReadInput>) -> i32;
 
+/// Reads of the live player, made at most ten times per second on the script
+/// tick. The observer must return promptly and must not call game natives.
+pub type PoseObserver = fn(position: [f32; 3], heading_degrees: f32, game_time_ms: u32);
+
 /// Keep our binding reference through the final companion callback.
 pub struct Session {
     _lua: Option<Library>,
@@ -81,6 +85,18 @@ impl Session {
     pub unsafe fn start_with_mcp(
         base: usize, size: usize, build: &str, mcp: Option<Arc<GameTick>>,
     ) -> Result<Option<Self>> {
+        // SAFETY: forwarded contract.
+        unsafe { Self::start_with_pose_observer(base, size, build, mcp, None) }
+    }
+
+    /// Activate the configured packages and optional game tick clients.
+    ///
+    /// # Safety
+    /// As [Self::start].
+    pub unsafe fn start_with_pose_observer(
+        base: usize, size: usize, build: &str, mcp: Option<Arc<GameTick>>,
+        observer: Option<PoseObserver>,
+    ) -> Result<Option<Self>> {
         let setting = HOST
             .var_os("SCRIPT_HOOK")
             .map(|(_, v)| v.to_string_lossy().to_string());
@@ -92,7 +108,7 @@ impl Session {
         };
         let catalog = Catalog::discover(Layout::current()?)?;
         let enabled = || catalog.packages.iter().filter(|pkg| pkg.enabled);
-        if mode == Mode::Tick && mcp.is_none() && enabled().next().is_none() {
+        if mode == Mode::Tick && mcp.is_none() && observer.is_none() && enabled().next().is_none() {
             ensure!(
                 setting.is_none(),
                 "tick requested with no enabled companions or Lua packages"
@@ -110,7 +126,7 @@ impl Session {
                         lua_library = Some(library);
                         sources.push(CompanionSource::Dll(catalog.layout.runtime.clone()));
                     }
-                    Err(error) if mcp.is_some() || enabled().any(|pkg| pkg.kind == Kind::Native) => {
+                    Err(error) if mcp.is_some() || observer.is_some() || enabled().any(|pkg| pkg.kind == Kind::Native) => {
                         eprintln!("VIctory Lua: {error:#}")
                     }
                     Err(error) => return Err(error),
@@ -124,8 +140,8 @@ impl Session {
         }
         let player_mods = !sources.is_empty();
         let mcp = mcp.filter(|_| mode == Mode::Tick);
-        if let Some(tick) = &mcp {
-            sources.push(crate::mcp::source(Arc::clone(tick))?);
+        if mode == Mode::Tick && (mcp.is_some() || observer.is_some()) {
+            sources.push(crate::mcp::source(mcp.clone(), observer)?);
         }
         let receipt = HOST
             .var_os("SCRIPT_HOOK_LOG")
