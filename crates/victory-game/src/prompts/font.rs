@@ -242,9 +242,7 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
 
 #[cfg(test)]
 mod tests {
-    use victory_core::pad::fallback_key;
-
-    use super::super::{ICONS, key_label};
+    use super::super::{ICONS, label_rows};
     use victory_formats::gfx::{Contour, Edge};
 
     use super::{EM_PIXELS, Fonts, contours};
@@ -254,9 +252,9 @@ mod tests {
         let fonts = Fonts::open();
         let characters: Vec<char> = ICONS
             .iter()
-            .flat_map(|(_, controls)| controls.iter())
-            .filter_map(|&control| key_label(fallback_key(control)))
-            .flat_map(str::chars)
+            .filter_map(|(_, controls)| label_rows(controls))
+            .flatten()
+            .flat_map(|row| row.chars().collect::<Vec<_>>())
             .collect();
 
         for character in characters {
@@ -265,7 +263,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{character}"));
             let advance = glyph.advance_ems;
             assert!(advance > 0.1 && advance < 1.5, "{character} {advance}");
-            assert!(!glyph.contours.is_empty(), "{character}");
+            assert_eq!(glyph.contours.is_empty(), character == ' ', "{character}");
             // Ems, not the font's design units: the outline stays within
             // the pen's advance and about an em of height.
             for contour in &glyph.contours {

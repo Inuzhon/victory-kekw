@@ -233,14 +233,19 @@ fn cap() -> Contour {
     }
 }
 
-/// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
-/// in two rows of two keys for four. `None` when a character has no glyph.
-fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
-    let rows: Vec<String> = if keys.len() == 4 {
-        keys.chunks(2).map(<[&str]>::concat).collect()
-    } else {
-        vec![keys.concat()]
-    };
+fn label_rows(controls: &[PadControl]) -> Option<Vec<String>> {
+    let keys = input_labels(controls)?;
+    Some(match (controls, keys.as_slice()) {
+        ([PadControl::RightStickUp, PadControl::RightStickDown], [up, down]) => {
+            vec![format!("{up}↑ {down}↓")]
+        }
+        (_, [a, b, c, d]) => vec![format!("{a}{b}"), format!("{c}{d}")],
+        _ => vec![keys.concat()],
+    })
+}
+
+/// The label's rows placed in the cell. `None` when a character has no glyph.
+fn label(rows: &[impl AsRef<str>], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     // Each row's contours, x from the row's start, y down from the first
     // row's baseline.
     let mut placed: Vec<Vec<Contour<EmPoint>>> = Vec::new();
@@ -248,7 +253,7 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     for row in rows {
         let mut contours = Vec::new();
         let mut pen = 0.0;
-        for character in row.chars() {
+        for character in row.as_ref().chars() {
             let glyph = glyphs.get(&character)?;
             let place = |[x, y]: EmPoint| [x + pen, down - y];
             contours.extend(glyph.contours.iter().map(|contour| contour.map(place)));
@@ -414,9 +419,12 @@ pub(crate) fn key_caps(
     let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
     let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
     let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
-    let icons: Vec<(&[PadControl], Vec<u16>)> = sprites
+    let icons: Vec<_> = sprites
         .iter()
-        .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
+        .filter_map(|sprite| {
+            let controls = wanted.remove(&sprite.id)?;
+            Some((label_rows(controls), still_shapes(sprite)?))
+        })
         .collect();
     if icons.iter().filter(|(_, shapes)| shapes.len() >= 2).count() < FEWEST_ICONS {
         return Err(Refusal::NotIconMovie);
@@ -427,9 +435,9 @@ pub(crate) fn key_caps(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|(controls, _)| input_labels(controls))
+        .filter_map(|(rows, _)| rows.as_ref())
         .flatten()
-        .flat_map(str::chars)
+        .flat_map(|row| row.chars())
     {
         if asked.insert(character)
             && let Some(found) = glyph(character)
@@ -438,7 +446,7 @@ pub(crate) fn key_caps(
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
-    for (controls, shapes) in &icons {
+    for (rows, shapes) in &icons {
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing. An icon keeps its picture when a shape of it
         // is drawn elsewhere too, or is not one shape this module writes.
@@ -451,10 +459,10 @@ pub(crate) fn key_caps(
         {
             continue;
         }
-        let Some(keys) = input_labels(controls) else {
+        let Some(rows) = rows else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let Some(label) = label(rows, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
         };
@@ -608,8 +616,8 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-    use std::collections::HashMap;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
     use victory_core::pad::{PadControl, VK_BACK, VK_RETURN, fallback_key};
@@ -619,7 +627,7 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label, label_rows};
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -627,6 +635,17 @@ mod tests {
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
         assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
         assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(
+            label_rows(controls(27).unwrap()),
+            Some(vec!["I↑ K↓".to_owned()])
+        );
+    }
+
+    #[test]
+    fn stock_keyboard_prompts_match_the_gameplay_keys() {
+        for (icon, label) in [(31, "C"), (32, "R"), (34, "Tab"), (36, "E"), (39, "M")] {
+            assert_eq!(input_labels(controls(icon).unwrap()), Some(vec![label]));
+        }
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -924,12 +943,12 @@ mod tests {
 
         let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
-        redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
+        // The D-pad and the annotated right-stick vertical pair use arrows.
+        redrawn_only(&redrawn, |id| !matches!(id / 100, 4..=11 | 27));
     }
 
     #[test]
-    fn the_enter_key_labels_the_a_button_and_backspace_the_b_button() {
+    fn enter_labels_a_and_c_labels_b() {
         let only = |wanted: char| {
             move |character: char| {
                 if character == wanted {
@@ -941,10 +960,10 @@ mod tests {
         };
 
         let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+        let crouch = key_caps(&icon_movie(&known_icons()), &only('C')).unwrap();
 
         redrawn_only(&enter, |id| id / 100 == 30);
-        redrawn_only(&backspace, |id| id / 100 == 31);
+        redrawn_only(&crouch, |id| id / 100 == 31);
         assert_eq!(key_label(VK_RETURN), Some("\u{21B5}"));
         assert_eq!(key_label(VK_BACK), Some("\u{232B}"));
         assert_eq!(controls(30), Some(&[PadControl::A][..]));
@@ -953,16 +972,14 @@ mod tests {
 
     #[test]
     fn each_character_is_asked_for_once() {
-        let asked = Cell::new(0);
+        let asked = RefCell::new(HashSet::new());
         let counting = |character| {
-            asked.set(asked.get() + 1);
+            assert!(asked.borrow_mut().insert(character), "{character}");
             square(character)
         };
 
         key_caps(&icon_movie(&known_icons()), &counting).unwrap();
-
-        // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
-        assert_eq!(asked.get(), 27);
+        assert!(asked.into_inner().contains(&'↑'));
     }
 
     #[test]
@@ -1017,7 +1034,7 @@ mod tests {
 
     #[test]
     fn four_keys_are_set_in_two_rows_inside_the_margin() {
-        let contours = label(&["A", "B", "C", "D"], &squares("ABCD")).unwrap();
+        let contours = label(&["AB", "CD"], &squares("ABCD")).unwrap();
 
         // 1.55 ems of height fill the 780 twips between the margins.
         let starts: Vec<Point> = contours.iter().map(|contour| contour.start).collect();
@@ -1043,7 +1060,7 @@ mod tests {
 
     #[test]
     fn two_keys_of_four_characters_stay_in_one_row() {
-        let contours = label(&["Esc", "\u{21B5}"], &squares("Esc\u{21B5}")).unwrap();
+        let contours = label(&["Esc\u{21B5}"], &squares("Esc\u{21B5}")).unwrap();
 
         assert_eq!(contours.len(), 4);
         assert!(
@@ -1055,8 +1072,9 @@ mod tests {
 
     #[test]
     fn a_label_with_a_character_without_a_glyph_is_not_drawn() {
-        assert_eq!(label(&["A", "B"], &squares("A")), None);
-        assert_eq!(label(&[], &squares("A")), None);
+        assert_eq!(label(&["AB"], &squares("A")), None);
+        let no_rows: [&str; 0] = [];
+        assert_eq!(label(&no_rows, &squares("A")), None);
     }
 
     #[test]

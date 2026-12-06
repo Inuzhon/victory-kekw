@@ -722,10 +722,12 @@ pub fn run(
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
-        if victory_hle::modules::gameinput::key_prompts() {
-            show_keys_in_prompts(&image, build);
-        } else {
-            show_gamepad_prompts(exe, build);
+        use victory_hle::modules::gameinput;
+        let asked = std::env::var("VICTORY_PROMPTS").unwrap_or_default();
+        match prompt_style(&asked, gameinput::key_prompts(), gameinput::prefers_playstation_prompts) {
+            PromptStyle::PlayStation => show_playstation_prompts(exe, build),
+            PromptStyle::Keyboard => show_keys_in_prompts(&image, build),
+            PromptStyle::Xbox => println!("prompts        Xbox buttons"),
         }
     }
     if execute {
@@ -813,6 +815,10 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
     unsafe { victory_hle::mousehook::install(image.base()) };
+    if let Some(offsets) = build.and_then(|build| build.pad_effects) {
+        // SAFETY: the original hash matched this build and no title thread is running.
+        unsafe { victory_hle::modules::gameinput::install_dualsense_triggers(&image, offsets.slot, offsets.apply) };
+    }
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     // In every build, so a release run can be timed on the game clock.
@@ -931,17 +937,30 @@ fn start_mcp(build: &str, console: Console, cfg: &victory_core::Config) -> Optio
 }
 
 #[cfg(windows)]
-fn show_gamepad_prompts(exe: &Path, build: Option<&victory_game::KnownBuild>) {
-    use victory_hle::modules::{dstorage, gameinput};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptStyle {
+    PlayStation,
+    Keyboard,
+    Xbox,
+}
 
-    let style = std::env::var("VICTORY_PROMPTS").unwrap_or_default();
-    let playstation = match style.trim().to_ascii_lowercase().as_str() {
-        "playstation" => true,
-        "gamepad" | "xbox" => false,
-        _ => gameinput::prefers_playstation_prompts(),
-    };
-    if !playstation || build.is_none() {
-        println!("prompts        Xbox buttons");
+#[cfg(windows)]
+fn prompt_style(asked: &str, keys: bool, playstation_present: impl FnOnce() -> bool) -> PromptStyle {
+    match asked.trim().to_ascii_lowercase().as_str() {
+        "playstation" => PromptStyle::PlayStation,
+        "gamepad" | "xbox" => PromptStyle::Xbox,
+        _ if playstation_present() => PromptStyle::PlayStation,
+        _ if keys => PromptStyle::Keyboard,
+        _ => PromptStyle::Xbox,
+    }
+}
+
+#[cfg(windows)]
+fn show_playstation_prompts(exe: &Path, build: Option<&victory_game::KnownBuild>) {
+    use victory_hle::modules::dstorage;
+
+    if build.is_none() {
+        println!("prompts        Xbox buttons: PlayStation symbols require a known build");
         return;
     }
     let archive = exe.with_file_name("data.rpf");
@@ -1427,6 +1446,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn a_connected_playstation_pad_selects_its_artwork_in_auto() {
+        use super::{PromptStyle, prompt_style};
+
+        assert_eq!(prompt_style("auto", false, || true), PromptStyle::PlayStation);
+        assert_eq!(prompt_style("auto", true, || true), PromptStyle::PlayStation);
+        assert_eq!(prompt_style("auto", true, || false), PromptStyle::Keyboard);
+        assert_eq!(prompt_style("", false, || false), PromptStyle::Xbox);
+        assert_eq!(prompt_style("xbox", true, || panic!("explicit artwork")), PromptStyle::Xbox);
+        assert_eq!(prompt_style("PlayStation", false, || panic!("explicit artwork")), PromptStyle::PlayStation);
+    }
 
     struct TempDir(PathBuf);
 

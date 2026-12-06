@@ -22,7 +22,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use victory_core::pad::{PadControl, fallback_key};
+use victory_core::pad::{PadControl, VK_BACK, VK_DOWN, VK_UP, fallback_key};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -32,6 +32,18 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+
+/// Installs the optional title effect hook for the matching executable.
+///
+/// # Safety
+/// The mapped image has been identified by hash, the offsets belong to it,
+/// and no title thread is running yet.
+#[cfg(windows)]
+pub unsafe fn install_dualsense_triggers(image: &victory_loader::LoadedImage, slot: u32, apply: u32) {
+    // SAFETY: the caller checked the executable and owns its startup.
+    unsafe { playstation::install_triggers(image, slot, apply) };
+}
+
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
@@ -124,11 +136,11 @@ const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C. The letters are
+/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and G. The letters are
 /// where a US keyboard has them ([`pad_key`]): the same keys under the
 /// fingers on every layout (Z/Q/S/D on AZERTY).
-/// Extra shooter bindings append Space (A), R (B), LShift/RShift (L3), LCtrl/RCtrl (R3).
-const FALLBACK_BUTTONS: [(u8, u32); 20] = [
+/// Extra keys append Space (A), Backspace (B), X (X), Shift (L3), Ctrl (R3).
+const FALLBACK_BUTTONS: [(u8, u32); 21] = [
     (fallback_key(PadControl::Menu), MENU),
     (fallback_key(PadControl::View), VIEW),
     (fallback_key(PadControl::A), A),
@@ -144,7 +156,8 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
     (fallback_key(PadControl::LeftStick), LEFT_STICK),
     (fallback_key(PadControl::RightStick), RIGHT_STICK),
     (0x20, A),           // Space
-    (b'R', B),           // Reload / Back
+    (VK_BACK, B),
+    (b'X', X),
     (0xA0, LEFT_STICK),  // LShift
     (0xA1, LEFT_STICK),  // RShift
     (0xA2, RIGHT_STICK), // LCtrl
@@ -153,7 +166,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 20] = [
 
 /// Where the stand-in pad's letters are on the keyboard: scan code (set 1)
 /// and the letter a US layout prints there.
-const LETTER_POSITIONS: [(u32, u8); 17] = [
+const LETTER_POSITIONS: [(u32, u8); 19] = [
     (0x10, b'Q'),
     (0x11, b'W'),
     (0x12, b'E'),
@@ -164,6 +177,7 @@ const LETTER_POSITIONS: [(u32, u8); 17] = [
     (0x1F, b'S'),
     (0x20, b'D'),
     (0x21, b'F'),
+    (0x22, b'G'),
     (0x23, b'H'),
     (0x24, b'J'),
     (0x25, b'K'),
@@ -171,6 +185,7 @@ const LETTER_POSITIONS: [(u32, u8); 17] = [
     (0x2C, b'Z'),
     (0x2D, b'X'),
     (0x2E, b'C'),
+    (0x32, b'M'),
 ];
 
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
@@ -395,6 +410,7 @@ struct PadOverlay {
     lt_override: Option<f32>,
     rt_override: Option<f32>,
     seat: VehicleSeat,
+    vehicle_wheel: bool,
 }
 
 /// Host input, or a fake in tests.
@@ -415,16 +431,32 @@ trait Source: Send {
     }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
-    /// Motor speeds: low frequency (left), high frequency (right).
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Motor speeds, in GameInput order: low, high, left trigger, right trigger.
+    fn rumble(&mut self, slot: usize, speeds: [u16; 4]);
+    #[cfg(windows)]
+    fn has_trigger_motors(&self, _slot: Option<usize>) -> bool { false }
 }
 
-fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+fn vehicle_wheel_key(vk: u8) -> bool {
+    matches!(vk, b'Q' | b'E' | VK_UP | VK_DOWN)
+}
+
+fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat, vehicle_wheel: bool) -> PadState {
     // The legacy sampler recenters the cursor; raw-input aiming owns it in native mode.
     #[cfg(windows)]
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
     }
+    #[cfg(windows)]
+    let bound = mnk::bound_buttons().unwrap_or_default();
+    #[cfg(not(windows))]
+    let bound = [];
+    keyboard_pad(keys, seat, vehicle_wheel, &bound)
+}
+
+fn keyboard_pad(
+    keys: &[KeyState], seat: VehicleSeat, vehicle_wheel: bool, bound: &[(u8, u32)],
+) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
@@ -437,22 +469,41 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     // With mouse and keyboard on, `bindings.ini`'s buttons count, and a key it binds
     // drives only what it binds there, not also the table's button (F was the left
     // stick's click in the table and the Y button, get in a vehicle, in the file).
-    #[cfg(windows)]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(windows))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| b.iter().any(|&(key, _)| key == vk));
-    let buttons = FALLBACK_BUTTONS
+    let rebound = |vk: u8| bound.iter().any(|&(key, _)| key == vk);
+    let normal_key = |vk| !vehicle_wheel || !vehicle_wheel_key(vk);
+    let mut buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
+            !(driving && matches!(vk, 0xA0..=0xA3))
+                && normal_key(vk) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+    buttons = bound.iter().fold(buttons, |all, &(vk, bit)| {
         // A bound letter counts by its place, as the table's do ([`pad_key`]); other keys
         // by their virtual key.
-        if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) { all | bit } else { all }
+        if keys.iter().any(|k| {
+            let physical = pad_key(k);
+            normal_key(physical) && (physical == vk || k.virtual_key == vk)
+        }) {
+            all | bit
+        } else {
+            all
+        }
     });
+    // The vehicle quick-select expects the two shoulders for horizontal steps
+    // and the right stick for its vertical sections. In this context the four
+    // keys must not also send the normal gameplay or D-pad buttons.
+    let mut right_up = on(PadControl::RightStickUp);
+    let mut right_down = on(PadControl::RightStickDown);
+    if vehicle_wheel {
+        for (vk, button) in [(b'Q', LEFT_SHOULDER), (b'E', RIGHT_SHOULDER)] {
+            if on_key(vk) != 0.0 {
+                buttons |= button;
+            }
+        }
+        right_up = right_up.max(on_key(VK_UP));
+        right_down = right_down.max(on_key(VK_DOWN));
+    }
     let (left_trigger, right_trigger, left_y) = if driving {
         (
             on(PadControl::LeftTrigger).max(on(PadControl::LeftStickDown)),
@@ -473,7 +524,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         left_x: on(PadControl::LeftStickRight) - on(PadControl::LeftStickLeft),
         left_y,
         right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
-        right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+        right_y: right_up - right_down,
     }
 }
 
@@ -541,7 +592,7 @@ impl MouseLook {
 
 #[cfg(test)]
 fn fallback(keys: &[KeyState]) -> PadState {
-    fallback_for_seat(keys, VehicleSeat::None)
+    fallback_for_seat(keys, VehicleSeat::None, false)
 }
 
 fn apply_trigger_overrides(mut pad: PadState, lt: Option<f32>, rt: Option<f32>) -> PadState {
@@ -565,11 +616,11 @@ fn effective_base_triggers(
     let base = if one_pad {
         pads.iter()
             .flatten()
-            .fold(fallback_for_seat(keys, seat), |a, b| merged(a, *b))
+            .fold(fallback_for_seat(keys, seat, false), |a, b| merged(a, *b))
     } else if let Some(first_pad) = pads.iter().flatten().next().copied() {
         first_pad
     } else {
-        fallback_for_seat(keys, seat)
+        fallback_for_seat(keys, seat, false)
     };
     (
         base.left_trigger.max(overlay_lt),
@@ -621,12 +672,14 @@ pub struct Device {
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
+    #[cfg(windows)]
+    trigger_info: DeviceInfo,
 }
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // read by title code
 struct DeviceInfo {
     size: u32,
@@ -689,6 +742,8 @@ impl Device {
             hub: std::ptr::null(),
             index,
             info,
+            #[cfg(windows)]
+            trigger_info: DeviceInfo { rumble_motors: 0xf, ..info },
         }
     }
 
@@ -990,7 +1045,7 @@ impl State {
         let visible_mouse = mouse.filter(|_| !routing.pads_only);
         self.update(devices, MOUSE, visible_mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
-        let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        let base_fallback = fallback_for_seat(&keys, overlay.seat, overlay.vehicle_wheel);
         if routing.one_pad {
             let pad = pads
                 .into_iter()
@@ -1167,7 +1222,8 @@ pub fn key_prompts() -> bool {
     !pads_only_for(controls(), mnk_on())
 }
 
-/// Pick the artwork for the pad the title gets first at startup.
+/// Pick PlayStation artwork from the physical pad at startup. A remapper's
+/// virtual Xbox pad can still own gameplay without choosing the artwork.
 #[cfg(windows)]
 pub fn prefers_playstation_prompts() -> bool {
     match controls() {
@@ -1175,7 +1231,6 @@ pub fn prefers_playstation_prompts() -> bool {
         Controls::Keyboard => false,
         Controls::Auto | Controls::Gamepad => {
             playstation::mode() != playstation::Mode::Off
-                && !host::gameplay_xinput_present()
                 && playstation::ready_at_start()
         }
     }
@@ -1211,7 +1266,7 @@ fn host() -> Box<dyn Source> {
         fn keys(&mut self) -> Vec<KeyState> {
             Vec::new()
         }
-        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        fn rumble(&mut self, _: usize, _: [u16; 4]) {}
     }
     Box::new(Nothing)
 }
@@ -1614,7 +1669,17 @@ static INPUT: Table<30> = Table([
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
-    unsafe { &(*this).info }
+    let device = unsafe { &*this };
+    #[cfg(windows)]
+    if device.index <= FALLBACK && playstation::triggers_enabled() {
+        let hub = device.hub();
+        if (device.index < PADS || hub.one_pad)
+            && lock(&hub.source).has_trigger_motors((!hub.one_pad).then_some(device.index))
+        {
+            return &device.trigger_info;
+        }
+    }
+    &device.info
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
@@ -1674,23 +1739,23 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let speeds = levels.map(|level| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
     let mut source = lock(&device.hub().source);
     if one_pad {
         // The one pad is every host pad.
         for slot in 0..PADS {
             if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+                source.rumble(slot, speeds);
             }
         }
     } else {
-        source.rumble(device.index, speed(low), speed(high));
+        source.rumble(device.index, speeds);
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -3420,6 +3485,9 @@ pub fn on_window_unfocused(hwnd: windows_sys::Win32::Foundation::HWND) {
         return;
     }
     host::suspend_mod_input();
+    if playstation::triggers_enabled() {
+        playstation::route_triggers(&[], false);
+    }
     MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     clear_map_inputs();
     lock(&UI_STATE).reset();
@@ -3823,15 +3891,6 @@ mod host {
         }
     }
 
-    pub(super) fn gameplay_xinput_present() -> bool {
-        let route = XInputRoute::for_poll(false, super::native_mouse_enabled(), super::mnk::enabled());
-        if route != XInputRoute::Gameplay {
-            return false;
-        }
-        let mut host = Host::default();
-        (0..PADS).any(|slot| host.xinput(slot).is_some())
-    }
-
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
@@ -3864,6 +3923,7 @@ mod host {
             super::apply_effective_capture(focused.unwrap_or(std::ptr::null_mut()), want, false);
             let seat = crate::mousehook::vehicle_seat();
             let wheel_active = crate::mousehook::is_radial_wheel_active();
+            let vehicle_wheel = seat != VehicleSeat::None && wheel_active;
             let mode = super::resolve_input_mode(
                 f1_open,
                 map_active,
@@ -3918,6 +3978,7 @@ mod host {
                     super::clear_map_inputs();
                     PadOverlay {
                         seat,
+                        vehicle_wheel,
                         ..Default::default()
                     }
                 }
@@ -3968,9 +4029,21 @@ mod host {
                     let wheel = {
                         let mut ws = super::lock(&super::WHEEL_STATE);
                         if wheel_active || ws.active {
-                            let dx = super::RAW_DX.swap(0, Ordering::AcqRel);
-                            let dy = super::RAW_DY.swap(0, Ordering::AcqRel);
+                            let mut dx = super::RAW_DX.swap(0, Ordering::AcqRel);
+                            let mut dy = super::RAW_DY.swap(0, Ordering::AcqRel);
                             *super::lock(&super::BLEND_LATCH) = (0, 0, 0, 0);
+                            if vehicle_wheel && keys.iter().any(|key| {
+                                let vk = super::pad_key(key);
+                                super::vehicle_wheel_key(vk)
+                                    || vk == super::fallback_key(super::PadControl::RightStickUp)
+                                    || vk == super::fallback_key(super::PadControl::RightStickDown)
+                            }) {
+                                // A parked mouse cursor would otherwise add a second stick direction.
+                                ws.cx = 0.0;
+                                ws.cy = 0.0;
+                                dx = 0;
+                                dy = 0;
+                            }
                             let (base_lt, base_rt) = super::effective_base_triggers(
                                 super::one_pad(),
                                 pads,
@@ -4010,6 +4083,7 @@ mod host {
                         lt_override: wheel.lt_override,
                         rt_override: wheel.rt_override,
                         seat,
+                        vehicle_wheel,
                     }
                 }
             }
@@ -4051,6 +4125,13 @@ mod host {
                     }
                     pads
                 });
+                if super::playstation::triggers_enabled() {
+                    let (open, pending) = victory_gpu::settings_pad_capture();
+                    let allowed = !keyboard_only && !open && !pending
+                        && self.hid_slots.iter().any(|id| id.is_some_and(|id| id & super::generic::ID == 0))
+                        && focused() && !crate::mousehook::is_menu_or_paused();
+                    super::playstation::route_triggers(&self.hid_slots, allowed);
+                }
                 // A Stadia controller takes the first slot XInput and the
                 // PlayStation pads leave empty (`VICTORY_HID_PADS=0`: not).
                 if let Some(stadia) = super::stadia::latest()
@@ -4179,7 +4260,15 @@ mod host {
                 .collect()
         }
 
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        fn has_trigger_motors(&self, slot: Option<usize>) -> bool {
+            if controls() == Controls::Keyboard {
+                return false;
+            }
+            let slots = slot.map_or(self.hid_slots.as_slice(), |i| &self.hid_slots[i..i + 1]);
+            super::playstation::has_trigger_motors(slots)
+        }
+
+        fn rumble(&mut self, slot: usize, speeds: [u16; 4]) {
             // A physical pad can be sampled exclusively for the mod's input API.
             if controls() == Controls::Keyboard {
                 return;
@@ -4187,7 +4276,7 @@ mod host {
             // A slot a HID pad has is one XInput left empty. Generic pads do not rumble.
             if let Some(id) = self.hid_slots[slot] {
                 if id & super::generic::ID == 0 {
-                    super::playstation::rumble(id, low, high);
+                    super::playstation::rumble(id, speeds);
                 }
                 return;
             }
@@ -4195,8 +4284,8 @@ mod host {
                 return;
             }
             let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
+                wLeftMotorSpeed: speeds[0],
+                wRightMotorSpeed: speeds[1],
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe {
@@ -4653,7 +4742,7 @@ mod tests {
         rt_override: Option<f32>,
         seat: VehicleSeat,
         keys: Vec<KeyState>,
-        rumble: Vec<(usize, u16, u16)>,
+        rumble: Vec<(usize, [u16; 4])>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -4670,6 +4759,7 @@ mod tests {
                 lt_override: h.lt_override,
                 rt_override: h.rt_override,
                 seat: h.seat,
+                vehicle_wheel: false,
             }
         }
 
@@ -4679,8 +4769,8 @@ mod tests {
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
         }
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
+        fn rumble(&mut self, slot: usize, speeds: [u16; 4]) {
+            self.0.lock().unwrap().rumble.push((slot, speeds));
         }
     }
 
@@ -5103,7 +5193,7 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'G')];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -5171,11 +5261,11 @@ mod tests {
         let at = |scan_code, virtual_key| KeyState { scan_code, virtual_key, ..Default::default() };
         let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (-1.0, 1.0, 0.0));
-        // Its key marked W is in the bottom row, where the left trigger is; the one marked A is
-        // the left shoulder's.
-        let pad = fallback(&[at(0x2C, b'W'), at(0x10, b'A')]);
+        // Its key marked W is in the bottom row, where the left trigger is.
+        // The physical right shoulder key is independent of its reported letter as well.
+        let pad = fallback(&[at(0x2C, b'W'), at(0x12, b'.')]);
         assert_eq!((pad.left_x, pad.left_y, pad.left_trigger), (0.0, 0.0, 1.0));
-        assert_eq!(pad.buttons, LEFT_SHOULDER);
+        assert_eq!(pad.buttons, RIGHT_SHOULDER);
         // A letter in none of the pad's places presses nothing (Dvorak's S, right of L).
         assert_eq!(fallback(&[at(0x27, b'S')]), PadState::default());
         // Keys that are no letters are the same on every layout.
@@ -5203,7 +5293,7 @@ mod tests {
         assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
         let device: *const Device = &hub.devices[FALLBACK];
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, [u16::MAX, 0, 0, 0])]);
         // And off again.
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
@@ -5316,10 +5406,10 @@ mod tests {
 
         type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
-        rumble(device, &[0.5, 1.0, 1.0, 1.0]);
+        rumble(device, &[0.5, 1.0, 2.0, 0.25]);
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, [32767, 65535, 65535, 16383]), (2, [0; 4])]);
     }
 
     /// RegisterSystemButtonCallback (slot 0x50) takes six arguments: the button
@@ -5371,7 +5461,7 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A | B | LEFT_STICK | RIGHT_STICK,
+                buttons: A | X | LEFT_STICK | RIGHT_STICK,
                 left_trigger: 1.0,
                 right_trigger: 1.0,
                 ..Default::default()
@@ -5594,27 +5684,27 @@ mod tests {
     fn driver_vs_passenger_seat_remaps_throttle_pitch_and_mouse_buttons() {
         let keys = vec![key(b'W'), key(b'F'), key(0x20), key(0xA0), key(0xA2)];
         // On foot / passenger: W drives left_y, LShift/LCtrl press L3/R3.
-        let on_foot = fallback_for_seat(&keys, VehicleSeat::None);
+        let on_foot = fallback_for_seat(&keys, VehicleSeat::None, false);
         assert_eq!(on_foot.left_y, 1.0);
         assert_eq!(on_foot.right_trigger, 0.0);
         assert_eq!(on_foot.buttons, A | LEFT_STICK | RIGHT_STICK);
 
-        let passenger = fallback_for_seat(&keys, VehicleSeat::Passenger);
+        let passenger = fallback_for_seat(&keys, VehicleSeat::Passenger, false);
         assert_eq!(passenger, on_foot);
 
         // Driver: W/S -> RT/LT, disconnected from left_y; LShift/LCtrl -> left_y (+1/-1) with L3/R3 suppressed; F -> L3 horn kept.
-        let driver = fallback_for_seat(&[key(b'W'), key(b'F'), key(0x20)], VehicleSeat::Driver);
+        let driver = fallback_for_seat(&[key(b'W'), key(b'F'), key(0x20)], VehicleSeat::Driver, false);
         assert_eq!(driver.right_trigger, 1.0);
         assert_eq!(driver.left_trigger, 0.0);
         assert_eq!(driver.left_y, 0.0);
         assert_eq!(driver.buttons, A | LEFT_STICK);
 
-        let driver_brake = fallback_for_seat(&[key(b'S'), key(0xA2)], VehicleSeat::Driver);
+        let driver_brake = fallback_for_seat(&[key(b'S'), key(0xA2)], VehicleSeat::Driver, false);
         assert_eq!(driver_brake.left_trigger, 1.0);
         assert_eq!(driver_brake.left_y, -1.0);
         assert_eq!(driver_brake.buttons, 0); // LCtrl -> R3 suppressed
 
-        let driver_pitch = fallback_for_seat(&[key(0xA0), key(0xA1), key(0xA3)], VehicleSeat::Driver);
+        let driver_pitch = fallback_for_seat(&[key(0xA0), key(0xA1), key(0xA3)], VehicleSeat::Driver, false);
         assert_eq!(driver_pitch.left_y, 1.0);
         assert_eq!(driver_pitch.buttons, 0); // LShift/RShift -> L3 & RCtrl -> R3 suppressed
 
@@ -5642,16 +5732,46 @@ mod tests {
             (RIGHT_STICK, 1.0, 1.0)
         );
 
-        // AircraftPilot keeps stock VIctory flight mapping: W/S -> left_y pitch, Z/C -> LT/RT, Shift/Ctrl -> L3/R3.
-        let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot);
+        // AircraftPilot keeps the on-foot axes: W/S -> left_y pitch, Z/G -> LT/RT, Shift/Ctrl -> L3/R3.
+        let pilot = fallback_for_seat(&keys, VehicleSeat::AircraftPilot, false);
         assert_eq!(pilot, on_foot);
         let pilot_pitch_down = fallback_for_seat(
-            &[key(b'S'), key(b'Z'), key(b'C')],
+            &[key(b'S'), key(b'Z'), key(b'G')],
             VehicleSeat::AircraftPilot,
+            false,
         );
         assert_eq!(pilot_pitch_down.left_y, -1.0);
         assert_eq!(pilot_pitch_down.left_trigger, 1.0);
         assert_eq!(pilot_pitch_down.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn on_foot_keys_match_the_stock_prompts() {
+        for (vk, button) in [
+            (b'M', VIEW), (b'C', B), (b'R', X), (9, LEFT_SHOULDER), (b'E', RIGHT_SHOULDER),
+            (b'V', 0), (b'Q', 0),
+        ] {
+            assert_eq!(keyboard_pad(&[key(vk)], VehicleSeat::None, false, &[]), PadState {
+                buttons: button,
+                ..Default::default()
+            }, "virtual key {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn vehicle_quick_select_routes_each_key_in_only_its_own_direction() {
+        let bound = [(b'Q', RIGHT_SHOULDER), (b'E', RIGHT_SHOULDER), (VK_UP, UP), (VK_DOWN, DOWN)];
+        for (vk, button, y) in [
+            (b'Q', LEFT_SHOULDER, 0.0), (b'E', RIGHT_SHOULDER, 0.0),
+            (VK_UP, 0, 1.0), (VK_DOWN, 0, -1.0), (b'I', 0, 1.0), (b'K', 0, -1.0),
+        ] {
+            let input = keyboard_pad(&[key(vk)], VehicleSeat::Driver, true, &bound);
+            assert_eq!((input.buttons, input.right_y), (button, y), "virtual key {vk:#x}");
+        }
+        for (vk, button) in [(VK_UP, UP), (VK_DOWN, DOWN)] {
+            let input = keyboard_pad(&[key(vk)], VehicleSeat::Driver, false, &bound);
+            assert_eq!((input.buttons, input.right_y), (button, 0.0));
+        }
     }
 
     #[test]

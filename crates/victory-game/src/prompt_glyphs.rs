@@ -2,8 +2,8 @@
 //! movie of vector button symbols in the user's `data.rpf`). Only shapes are
 //! replaced, so every symbol, name and script of the title's movie stays as
 //! it is: the face-button letters become Kenney's cross, circle, square and
-//! triangle, the bumper and trigger labels L1, L2, R1, R2, and View the
-//! touchpad, all inside the title's own button frames. The new movie keeps
+//! triangle, the bumper and trigger labels L1, L2, R1, R2, the stick clicks
+//! L3 and R3, and Menu and View become Options and the touchpad. The movie keeps
 //! the old one's length, and its zlib stream the old stream's length, so the
 //! archive entry is served in place (`VICTORY_FILE_PATCH`).
 //!
@@ -254,11 +254,18 @@ enum Label {
     /// A trigger: the title draws its label as two shapes; the lettering is
     /// fitted to both and split between them.
     Trigger(&'static str),
+    /// A clean disc with L3 or R3 in place of the Xbox stick-click arrows.
+    Stick(&'static str),
+    /// The silhouette of Options in place of the Xbox Menu disc and bars.
+    Options,
 }
 
 /// The buttons that change, by the number in their symbol name.
-fn labels() -> [(u32, Label); 9] {
+fn labels() -> [(u32, Label); 12] {
     [
+        // Stick clicks and Options from the mapping in LARP b8c34eb.
+        (16, Label::Stick(L3)),
+        (25, Label::Stick(R3)),
         (30, Label::Face(kenney::CROSS)),
         (31, Label::Face(kenney::CIRCLE)),
         (32, Label::Face(kenney::SQUARE)),
@@ -267,6 +274,7 @@ fn labels() -> [(u32, Label); 9] {
         (35, Label::Trigger(kenney::L2)),
         (36, Label::Bumper(kenney::R1)),
         (37, Label::Trigger(kenney::R2)),
+        (38, Label::Options),
         (39, Label::Pad(kenney::TOUCHPAD)),
     ]
 }
@@ -326,6 +334,17 @@ pub fn rebuild(movie: &[u8]) -> Result<Vec<u8>, String> {
             .get(&place.character.ok_or("a part without a character")?)
             .ok_or_else(|| "a part is not a shape".into())
     };
+    let mut uses = HashMap::<u16, usize>::new();
+    for id in sprites.values().flatten().filter_map(|place| place.character) {
+        *uses.entry(id).or_default() += 1;
+    }
+    // The back of the left stick's movement icon is already a plain disc.
+    let stick_disc = names.iter().find(|&(_, &number)| number == 17)
+        .and_then(|(&id, _)| shape_at(id, sprites.get(&id)?.len().checked_sub(1)?).ok())
+        .map(|shape| {
+            let [x0, x1, y0, y1] = px(shape.bounds);
+            (x1 - x0).min(y1 - y0)
+        });
     let mut new = HashMap::new();
     for (number, label) in labels() {
         let sprite = *names
@@ -379,12 +398,64 @@ pub fn rebuild(movie: &[u8]) -> Result<Vec<u8>, String> {
                 put(left, &l);
                 put(top, &r);
             }
+            Label::Stick(_) | Label::Options => {
+                let count = sprites[&sprite].len();
+                let parts: Vec<_> = (0..count).rev().map(|n| shape_at(sprite, n))
+                    .collect::<Result<_, _>>()?;
+                let [back, middle @ .., front] = parts.as_slice() else {
+                    return Err(format!("button {number}: missing icon layers"));
+                };
+                if parts.iter().any(|shape| uses[&shape.id] != 1) {
+                    return Err(format!("button {number}: shared icon layers"));
+                }
+                let frame = px(back.bounds);
+                let across = (frame[1] - frame[0]).min(frame[3] - frame[2]);
+                let back_color = match back.fills.first() {
+                    Some(swf::Fill::Solid(rgba)) => *rgba,
+                    _ => return Err(format!("button {number}: no solid frame colour")),
+                };
+                let (background, foreground) = if let Label::Stick(text) = label {
+                    let size = stick_disc.unwrap_or(across);
+                    (fit(&contours(DISC), frame, size, size),
+                        fit(&contours(text), frame, size * 0.39, size * 0.67))
+                } else {
+                    (fit(&contours(OPTIONS), frame, across, across), Vec::new())
+                };
+                put(front, &foreground);
+                for layer in middle {
+                    put(layer, &[]);
+                }
+                new.insert(back.id, swf::define_shape3(back.id, back_color, &edges(&background)));
+            }
         }
     }
     let body = swf::replace_shapes(movie, &new).ok_or("the movie could not be rebuilt")?;
     swf::with_length(body, movie.len())
         .ok_or_else(|| "the new movie is longer than the title's".into())
 }
+
+// Simple vector labels for the stick clicks and the DualSense Options button.
+const DISC: &str = concat!(
+    "M32 1 Q44.84 1 53.92 10.08 63 19.16 63 32 63 44.84 53.92 53.92 ",
+    "44.84 63 32 63 19.16 63 10.08 53.92 1 44.84 1 32 1 19.16 10.08 10.08 19.16 1 32 1 Z",
+);
+const L3: &str = concat!(
+    "M8 16 L14 16 14 42 27 42 27 48 8 48 Z ",
+    "M33 16 L49 16 55 21 55 29 51 32 55 36 55 43 49 48 33 48 ",
+    "33 42 47 42 49 40 49 37 47 35 37 35 37 29 47 29 49 27 49 24 47 22 33 22 Z",
+);
+const R3: &str = concat!(
+    "M7 16 L20 16 26 21 26 30 21 35 27 48 20 48 14 36 13 36 13 48 7 48 Z ",
+    "M13 22 L13 30 18 30 20 28 20 24 18 22 Z ",
+    "M33 16 L49 16 55 21 55 29 51 32 55 36 55 43 49 48 33 48 ",
+    "33 42 47 42 49 40 49 37 47 35 37 35 37 29 47 29 49 27 49 24 47 22 33 22 Z",
+);
+const OPTIONS: &str = concat!(
+    "M14 6 L50 6 50 11 14 11 Z M14 16 L50 16 50 21 14 21 Z ",
+    "M14 26 L50 26 50 31 14 31 Z ",
+    "M31 38 L33 38 Q41 38 41 46 L41 52 Q41 60 33 60 L31 60 ",
+    "Q23 60 23 52 L23 46 Q23 38 31 38 Z",
+);
 
 /// The zlib stream for the rebuilt movie, `stream_len` bytes long (the
 /// title's stream length).
@@ -482,6 +553,24 @@ mod tests {
         assert_ne!(before.data, after.data);
         assert_eq!(before.data.len(), after.data.len());
         assert_eq!(symbols(&before.data), symbols(&after.data));
+        let names = symbols(&after.data).unwrap();
+        let shapes: HashMap<_, _> = swf::movie_tags(&after.data).unwrap().into_iter()
+            .filter(|tag| swf::is_shape(tag.code))
+            .map(|tag| {
+                let shape = swf::parse_shape(tag.code, &after.data[tag.body]).unwrap();
+                (shape.id, shape)
+            }).collect();
+        for tag in swf::movie_tags(&after.data).unwrap() {
+            if tag.code == swf::DEFINE_SPRITE
+                && let Some((id, places)) = swf::sprite_places(&after.data, tag.body)
+                && let Some(n @ (16 | 25 | 38)) = names.get(&id)
+            {
+                let visible = places.iter().filter(|place| {
+                    !shapes[&place.character.unwrap()].edges.is_empty()
+                }).count();
+                assert_eq!(visible, if *n == 38 { 1 } else { 2 }, "icon {n}");
+            }
+        }
         println!("prompt stream at {:#x}, {} bytes, rebuilt in {:.2}s",
             patch.offset, patch.original.len(), started.elapsed().as_secs_f64());
     }
@@ -513,10 +602,10 @@ mod tests {
         // Header: signature, version, length (set below), an empty frame rectangle, frame rate, frame count.
         let mut m = vec![b'G', b'F', b'X', 8, 0, 0, 0, 0, 0, 0, 30, 1, 0];
         let (mut next, mut names) = (1u16, Vec::new());
-        for n in [4u32, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] {
+        for n in [4u32, 16, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] {
             let mut parts = vec![square(1.5, 1.5, 62.5, 62.5, 4)];
             parts.push(square(16.0, 19.0, 33.0, 45.0, 30));
-            if matches!(n, 35 | 37) {
+            if matches!(n, 16 | 25 | 35 | 37 | 38) {
                 parts.push(square(32.0, 17.0, 53.0, 45.0, 30));
             }
             let mut sprite = Vec::new();
@@ -591,8 +680,9 @@ mod tests {
             .zip(&b)
             .filter(|(x, y)| m[x.start..x.body.end] != out[y.start..y.body.end])
             .count();
-        // 7 one-label buttons + 2 triggers with two labels each; the discs and buttons 4 and 38 stay.
-        assert_eq!(changed, 11);
+        // Seven one-label buttons, two two-label triggers, and all three
+        // layers of the stick clicks and Options.
+        assert_eq!(changed, 20);
         assert_eq!(symbols(&out), symbols(&m));
         let target = zlib_exact::exact(&m, usize::MAX, zlib_exact::zopfli)
             .map_or(0, |s| s.len())

@@ -25,6 +25,14 @@ pub struct KnownBuild {
     pub required_files: &'static [RequiredFile],
     /// Checked offsets for the keyboard prompt hook.
     pub key_prompts: prompts::HookOffsets,
+    /// Where this build applies the primary pad's trigger effects.
+    pub pad_effects: Option<PadEffectOffsets>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PadEffectOffsets {
+    pub slot: u32,
+    pub apply: u32,
 }
 
 /// A file of the package that the build needs, relative to its folder
@@ -111,6 +119,8 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
     },
+    // Pad apply for 1.0.2.1, from LARP b8c34eb (GPL-3.0-or-later).
+    pad_effects: Some(PadEffectOffsets { slot: 0x65f_1cf0, apply: 0xc1_6250 }),
 }];
 
 /// What is wrong with a package's required files: those not there, and

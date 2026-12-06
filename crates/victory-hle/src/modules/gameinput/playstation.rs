@@ -18,6 +18,11 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
+mod triggers;
+use triggers::Triggers;
+
+#[cfg(windows)]
+pub(super) use triggers::{enabled as triggers_enabled, install as install_triggers};
 
 const SONY: u16 = 0x054C;
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
@@ -194,20 +199,27 @@ fn crc32(parts: &[&[u8]]) -> u32 {
     !crc
 }
 
-/// The output report that sets the motors (`low` the left, heavy one;
-/// `high` the right, light one); lights and the DualSense's adaptive
-/// triggers are left as they are. Over Bluetooth the report is 78 bytes
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Feedback {
+    motors: [u16; 2],
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+}
+
+/// The report sets body rumble and, on DualSense, any requested adaptive
+/// trigger effects or lightbar colour. Over Bluetooth the report is 78 bytes
 /// ending in its CRC (seeded with 0xA2, the HID output header). Windows takes
 /// a write as long as the device's longest output report (`length`, 547 bytes
 /// for these pads over Bluetooth), so the report is padded with zeros to
 /// that after the CRC, which stays at 74.
-pub(super) fn rumble_report(
+fn output_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
-    low: u16,
-    high: u16,
+    feedback: Feedback,
+    release_lightbar: bool,
 ) -> Vec<u8> {
+    let [low, high] = feedback.motors;
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let mut r = vec![0u8; if bluetooth { 78 } else { length.max(32) }];
     // Where the part both transports share (flags, then the motors) starts.
@@ -244,6 +256,26 @@ pub(super) fn rumble_report(
     };
     r[motors] = high;
     r[motors + 1] = low;
+    if pad == Sony::DualSense {
+        for (start, flag, effect) in [
+            (10, 0x04, feedback.triggers.right), (21, 0x08, feedback.triggers.left),
+        ] {
+            if effect[0] != 0
+                && let Some(field) = r.get_mut(common + start..common + start + effect.len())
+            {
+                field.copy_from_slice(&effect);
+                r[common] |= flag;
+            }
+        }
+        if let Some(rgb) = feedback.lightbar
+            && let Some(field) = r.get_mut(common + 44..common + 47)
+        {
+            field.copy_from_slice(&rgb);
+            r[common + 1] |= 0x04;
+        } else if release_lightbar {
+            r[common + 1] |= 0x08;
+        }
+    }
     if bluetooth {
         let crc = crc32(&[&[0xA2], &r[..74]]);
         r[74..].copy_from_slice(&crc.to_le_bytes());
@@ -253,7 +285,25 @@ pub(super) fn rumble_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, ready_at_start, rumble, stop_rumble};
+fn lightbar_colour() -> Option<[u8; 3]> {
+    static COLOUR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
+        let value = std::env::var("VICTORY_DS_LIGHTBAR").ok()?;
+        let value = value.trim();
+        let hex = value.strip_prefix('#').unwrap_or(value);
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(colour) = u32::from_str_radix(hex, 16)
+        {
+            let [_, r, g, b] = colour.to_be_bytes();
+            return Some([r, g, b]);
+        }
+        tracing::warn!("DualSense: VICTORY_DS_LIGHTBAR expects RRGGBB");
+        None
+    });
+    *COLOUR
+}
+
+#[cfg(windows)]
+pub(super) use host::{has_trigger_motors, hid_paths, pads, ready_at_start, route_triggers, rumble, stop_rumble};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -314,7 +364,7 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -342,8 +392,10 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, dongle_empty, mac, parse, rumble_report, serial_mac,
+        DONGLE, Feedback, PadState, SONY, Sony, Triggers, dongle_empty, lightbar_colour, mac,
+        output_report, parse, serial_mac,
     };
+    use super::triggers::{Lightbar, TitleEffects};
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -361,19 +413,23 @@ mod host {
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
+        kind: Sony,
         path: Vec<u16>,
         /// The pad's Bluetooth address, the same over USB and Bluetooth:
         /// one pad seen through both is opened once.
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
-        /// The motor speeds (low, high) the title asked for last; the
-        /// reader sends them when they change.
-        rumble: (u16, u16),
+        feedback: Feedback,
+        triggers_routed: bool,
+        title_effects: Triggers,
     }
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    const NO_PAD: u64 = u64::MAX;
+    static TITLE_PAD: AtomicU64 = AtomicU64::new(NO_PAD);
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -422,9 +478,59 @@ mod host {
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
     /// these speeds; its reader sends them with the next report. A pad that
     /// went away is ignored.
-    pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
-        if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-            pad.rumble = (low, high);
+    pub(in super::super) fn rumble(id: u64, [low, high, left, right]: [u16; 4]) {
+        let mut pads = lock();
+        if !STOPPING.load(Ordering::Relaxed) && let Some(pad) = pads.iter_mut().find(|pad| pad.id == id) {
+            pad.feedback.motors = [low, high];
+            if pad.triggers_routed {
+                pad.feedback.triggers = Triggers::rumble(left, right);
+            }
+        }
+    }
+
+    pub(in super::super) fn has_trigger_motors(slots: &[Option<u64>]) -> bool {
+        lock().iter().any(|pad| pad.kind == Sony::DualSense && pad.state.is_some()
+            && slots.contains(&Some(pad.id)))
+    }
+
+    /// Only native DualSense pads assigned to gameplay can receive effects.
+    /// The title's apply method supplies effects for the primary slot.
+    pub(in super::super) fn route_triggers(slots: &[Option<u64>], allowed: bool) {
+        let mut pads = lock();
+        let allowed = allowed && !STOPPING.load(Ordering::Relaxed);
+        let primary = slots.first().copied().flatten();
+        let mut title_pad = NO_PAD;
+        for pad in pads.iter_mut().filter(|pad| pad.kind == Sony::DualSense) {
+            pad.triggers_routed = allowed && pad.state.is_some() && slots.contains(&Some(pad.id));
+            if !pad.triggers_routed {
+                pad.feedback.triggers = Triggers::default();
+            }
+            if pad.triggers_routed && primary == Some(pad.id) {
+                title_pad = pad.id;
+            } else {
+                pad.title_effects = Triggers::default();
+                pad.feedback.lightbar = None;
+            }
+        }
+        TITLE_PAD.store(title_pad, Ordering::Relaxed);
+    }
+
+    pub(super) fn title_pad() -> Option<u64> {
+        let id = TITLE_PAD.load(Ordering::Relaxed);
+        (id != NO_PAD).then_some(id)
+    }
+
+    pub(super) fn set_title_effects(id: u64, effects: TitleEffects) {
+        let mut pads = lock();
+        if title_pad() == Some(id)
+            && let Some(pad) = pads.iter_mut().find(|pad| pad.id == id && pad.state.is_some())
+        {
+            pad.title_effects = pad.title_effects.updated(effects.triggers);
+            match effects.lightbar {
+                Some(Lightbar::Colour(rgb)) => pad.feedback.lightbar = Some(rgb),
+                Some(Lightbar::Restore) => pad.feedback.lightbar = None,
+                None => {}
+            }
         }
     }
 
@@ -433,9 +539,15 @@ mod host {
     /// send it with their next report, within a few milliseconds.
     pub(in super::super) fn stop_rumble() -> bool {
         let mut pads = lock();
-        let any = pads.iter().any(|pad| pad.rumble != (0, 0));
+        STOPPING.store(true, Ordering::Relaxed);
+        TITLE_PAD.store(NO_PAD, Ordering::Relaxed);
+        let any = pads.iter().any(|pad| pad.feedback != Feedback::default()
+            || pad.title_effects != Triggers::default()
+            || (pad.kind == Sony::DualSense && lightbar_colour().is_some()));
         for pad in pads.iter_mut() {
-            pad.rumble = (0, 0);
+            pad.feedback = Feedback::default();
+            pad.title_effects = Triggers::default();
+            pad.triggers_routed = false;
         }
         any
     }
@@ -613,10 +725,13 @@ mod host {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     pads.push(Pad {
                         id,
+                        kind: pad,
                         path: path.clone(),
                         mac,
                         state: None,
-                        rumble: (0, 0),
+                        feedback: Feedback::default(),
+                        title_effects: Triggers::default(),
+                        triggers_routed: false,
                     });
                     id
                 })
@@ -666,11 +781,16 @@ mod host {
             dongle,
             bluetooth,
         } = link;
-        // Sets the state, and tells the motor speeds the title wants.
+        // Set the input snapshot and read this connection's desired output.
         let set = |state: Option<PadState>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
-                pad.rumble
+                if state.is_none() {
+                    pad.feedback = Feedback::default();
+                    pad.title_effects = Triggers::default();
+                    pad.triggers_routed = false;
+                }
+                Feedback { triggers: pad.title_effects.or(pad.feedback.triggers), ..pad.feedback }
             })
         };
         // SAFETY: unnamed manual-reset events; no security attributes.
@@ -682,23 +802,47 @@ mod host {
         };
         // The speeds the pad was sent last (a new connection's motors are
         // still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        let (mut sent, mut wanted) = (Feedback::default(), Feedback::default());
+        let lightbar = (kind == Sony::DualSense).then(lightbar_colour).flatten();
+        let output = reports.output;
+        let mut retry_at = Instant::now();
         let mut write_failed = false;
+        let mut sent_triggers = false;
+        let mut send = |mut wanted: Feedback, connected: bool| {
+            if connected {
+                wanted.lightbar = lightbar.or(wanted.lightbar);
+            }
+            if wanted == sent || output == 0 || wrote.is_null()
+                || Instant::now() < retry_at
+            {
+                return;
+            }
+            let changed = Feedback { triggers: sent.triggers.transition(wanted.triggers), ..wanted };
+            let release_lightbar = sent.lightbar.is_some() && wanted.lightbar.is_none();
+            let report = output_report(kind, bluetooth, output, changed, release_lightbar);
+            if write(handle, wrote, &report) {
+                sent = wanted;
+                let [left, right] = [wanted.triggers.left[0], wanted.triggers.right[0]];
+                if !sent_triggers && (left != 0 || right != 0) {
+                    sent_triggers = true;
+                    tracing::info!(bluetooth, left, right, "PlayStation adaptive trigger report sent");
+                }
+            } else {
+                retry_at = Instant::now() + Duration::from_millis(u64::from(WRITE_MS));
+                if !write_failed {
+                    write_failed = true;
+                    tracing::info!(pad = kind.name(), bluetooth, "a PlayStation pad output report did not go out");
+                }
+            }
+        };
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
-            if wanted != sent && reports.output > 0 && !wrote.is_null() {
-                sent = wanted;
-                let report = rumble_report(kind, bluetooth, reports.output, wanted.0, wanted.1);
-                if !write(handle, wrote, &report) && !write_failed {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
-                }
+            if STOPPING.load(Ordering::Relaxed) {
+                send(Feedback::default(), false);
+            } else {
+                send(wanted, true);
             }
             // SAFETY: plain data; only the event is set.
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -735,7 +879,8 @@ mod host {
                 }
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
-                set(None);
+                wanted = set(None).unwrap_or_default();
+                send(wanted, false);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -759,6 +904,7 @@ mod host {
                 wanted = asked;
             }
         };
+        send(Feedback::default(), false);
         tracing::info!(
             why,
             pad = kind.name(),
@@ -1131,27 +1277,58 @@ mod tests {
 
     #[test]
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
-        let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000);
+        let report = |pad, bluetooth, length, low, high| {
+            output_report(pad, bluetooth, length, Feedback { motors: [low, high], ..Default::default() }, false)
+        };
+        let r = report(Sony::DualSense, false, 48, 0xFF00, 0x8000);
         assert_eq!(r.len(), 48);
         assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
-        let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000);
+        let r = report(Sony::DualShock4, false, 32, 0x1000, 0x2000);
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
         // Over Bluetooth the CRC ends the 78-byte report however long the
         // write is.
         for pad in [Sony::DualSense, Sony::DualShock4] {
             for length in [78, 547] {
-                let r = rumble_report(pad, true, length, 0xFFFF, 0);
+                let r = report(pad, true, length, 0xFFFF, 0);
                 assert_eq!(r.len(), length);
                 let crc = crc32(&[&[0xA2], &r[..74]]);
                 assert_eq!(&r[74..78], &crc.to_le_bytes());
                 assert!(r[78..].iter().all(|&b| b == 0));
             }
         }
-        let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0);
+        let r = report(Sony::DualSense, true, 547, 0xFFFF, 0);
         assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
-        let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0);
+        let r = report(Sony::DualShock4, true, 547, 0xFFFF, 0);
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn usb_and_bluetooth_reports_apply_and_release_each_trigger() {
+        let triggers = Triggers::rumble(u16::MAX, 1);
+        let rgb = [2, 4, 8];
+        for (bt, len, common) in [(false, 48, 1), (true, 547, 3)] {
+            let feedback = Feedback { triggers, lightbar: Some(rgb), ..Default::default() };
+            let r = output_report(Sony::DualSense, bt, len, feedback, false);
+            assert_eq!(r.len(), len);
+            assert_eq!(r[common], 0x0f);
+            assert_eq!(r[common + 1], 0x04);
+            assert_eq!(&r[common + 10..common + 21], &triggers.right);
+            assert_eq!(&r[common + 21..common + 32], &triggers.left);
+            assert_eq!(&r[common + 44..common + 47], &rgb);
+            if bt {
+                assert_eq!(&r[74..78], &crc32(&[&[0xa2], &r[..74]]).to_le_bytes());
+            }
+            let trigger_off = triggers.transition(Triggers::default());
+            let feedback = Feedback { triggers: trigger_off, ..Default::default() };
+            let r = output_report(Sony::DualSense, bt, len, feedback, true);
+            assert_eq!((r[common + 10], r[common + 21]), (0x05, 0x05));
+            assert_eq!(r[common + 1], 0x08);
+        }
+        let feedback = Feedback { triggers, lightbar: Some(rgb), ..Default::default() };
+        let r = output_report(Sony::DualShock4, false, 32, feedback, false);
+        assert_eq!(&r[..2], &[0x05, 0x01]);
+        assert!(r[2..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1179,11 +1356,11 @@ mod tests {
         let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
         eprintln!("PlayStation pads: {ids:?}");
         for &id in &ids {
-            rumble(id, 0xFFFF, 0x8000);
+            rumble(id, [0xFFFF, 0x8000, 0, 0]);
         }
         std::thread::sleep(Duration::from_secs(1));
         for &id in &ids {
-            rumble(id, 0, 0);
+            rumble(id, [0; 4]);
         }
         let seconds = std::env::var("VICTORY_PAD_SECONDS")
             .ok()

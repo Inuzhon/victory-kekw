@@ -58,11 +58,12 @@ launch to presentation and links to the README and architecture of each crate.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
    signed): "More info", then "Run anyway".
 
-Gamepad prompts are selected at launch. A PlayStation pad read directly gets
-PlayStation symbols, and XInput gets the Xbox set. Set
-`VICTORY_PROMPTS=playstation` or `VICTORY_PROMPTS=xbox` to choose the artwork
-in gamepad mode. Keyboard modes still use their own prompt renderer, with the
-original icons for animated holds and for a legacy custom bindings file.
+Gamepad prompts are selected at launch. Auto picks PlayStation symbols when
+it detects a physical Sony pad, including when Steam Input exposes an Xbox pad
+alongside it. Set `VICTORY_PROMPTS=playstation` or `VICTORY_PROMPTS=xbox` to
+choose the artwork. The Keyboard control mode uses its own prompt renderer
+in Auto, with the original icons for animated holds and for legacy bindings.
+Set `VICTORY_DS_TRIGGERS=1` for adaptive triggers on a DualSense read over HID.
 
 - The first start asks once whether to download NVIDIA's DLSS and frame
   generation files (about 70 MB) from NVIDIA's own GitHub. They are NVIDIA's
@@ -217,16 +218,18 @@ In F1, **CONTROLS** selects Auto, Keyboard, Gamepad, or DualSense (Native). Save
     fast D-pad `Up` / `Down`, `Mouse4`/`Mouse5` = `LB` / `RB` tabs.
   - **On foot / aircraft**: `WASD` move/pitch, `LMB` = RT (fire), `RMB` = LT
     (aim), `MMB` / `H` / `Ctrl` = R3, `Shift` / `F` = L3, `Space` / `Enter` = A,
-    `R` / `Backspace` = B, `X` / `Y`, `Q` = LB, `E` = RB, `Esc` = Menu,
-    `Tab` = View, Arrow keys = D-pad (when no controller is attached, `IJKL` and
-    `Z`/`C` also drive the stand-in right stick and triggers).
-  - **Radial wheel (`Q`)**: moving the mouse selects sectors; scrolling the
+    `C` crouches, `R` reloads, `E` takes cover, `M` toggles the minimap,
+    `Backspace` goes back and `Esc` opens the pause menu. The arrow keys drive
+    the D-pad. `IJKL` and `Z`/`G` also drive the stand-in right stick and triggers.
+  - **Equipment wheel (`Tab`)**: moving the mouse selects sectors; scrolling the
     mouse wheel cycles sub-slot items via `RT` / `LT` (`VICTORY_WHEEL_SCROLL_INVERT=1`
     inverts wheel direction).
   - **Driving (non-aircraft vehicles)**: `W` = RT (throttle), `S` = LT
     (brake/reverse), `A`/`D` steer, `LShift`/`LCtrl` pitch forward/back
     (bikes/boats), `Space` = A, `E` = RB (handbrake), `F` = L3 (horn), `MMB` = R3
     (look behind), and when the radial wheel is closed `RMB` = LB / `LMB` = RB.
+    In vehicle quick-select, `Q` and `E` step left and right, and `Up` / `Down`
+    or `I` / `K` move between sections.
   - **Tuning env vars**: `VICTORY_MOUSE_SENS` (default `0.0015`),
     `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_WHEEL_SENS` (default `0.008`),
     `VICTORY_WHEEL_SCROLL_INVERT=1`, `VICTORY_MAP_DRAG_SENS` (default `2.5`),
