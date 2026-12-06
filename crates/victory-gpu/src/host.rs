@@ -16613,6 +16613,7 @@ impl Meter {
                         "GPU memory"
                     );
                     crate::shadow::log_take_blocks();
+                    crate::shadow::log_heap_feed();
                     crate::shadow::log_tiled_memory();
                 }
                 // What the queue's room test (`crate::resource::room`) weighs.
@@ -17398,7 +17399,7 @@ impl Host {
             p.panel.draw(self, copy, &back, (width, height), format, None);
             modlayer::draw(&mut p.mods, self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
-            p.advisor.draw(self, copy, &back, (width, height), format, p.notice.showing());
+            p.advisor.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
