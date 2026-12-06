@@ -3,7 +3,7 @@ use super::{
     RIGHT_STICK, UP, VIEW, X, Y,
 };
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use victory_core::pad::PadControl;
+use victory_core::pad::{PadControl, current_keyboard_bindings};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -287,7 +287,7 @@ fn load() -> Option<Bindings> {
     let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
     match std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
-        .and_then(|s| parse(&s))
+        .and_then(|s| parse(&current_keyboard_bindings(&s)))
     {
         Ok(b) => Some(b),
         Err(e) => {
@@ -591,7 +591,10 @@ mod tests {
         let b = parse(include_str!("../../../../bindings.ini")).unwrap();
         assert_eq!(b.axes[1], [1]);
         assert_eq!(b.axes[0], [2]);
-        assert!(b.buttons.contains(&(b'F', Y)));
+        for binding in [(b'F', Y), (b'M', VIEW), (b'C', B), (b'R', X), (9, LEFT_SHOULDER), (b'E', RIGHT_SHOULDER)] {
+            assert!(b.buttons.contains(&binding), "{binding:?}");
+        }
+        assert!(!b.buttons.iter().any(|&(vk, _)| matches!(vk, b'Q' | b'V')));
         assert!(parse("RT=NotAKey").is_err());
     }
 

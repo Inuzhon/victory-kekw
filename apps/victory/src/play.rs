@@ -197,6 +197,9 @@ const KEPT: &[&str] = &[
     "VICTORY_MAP_DRAG_INVERT",
     "VICTORY_MENU_MOUSE",
     "VICTORY_VEHICLE_AUTO_CENTER",
+    "VICTORY_DUALSENSE",
+    "VICTORY_DS_TRIGGERS",
+    "VICTORY_DS_LIGHTBAR",
     "VICTORY_PROMPTS",
 ];
 
@@ -209,7 +212,7 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 /// Not a switch: what `settings` turned off for want of DLSS, for `prepare` to say and take out.
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
-const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+const MNK_BINDINGS: &str = victory_core::pad::DEFAULT_KEYBOARD_BINDINGS;
 
 /// Writes the default bindings to `file` if nothing is there, and never over a file that is:
 /// the file is made and opened in one step that fails when it exists (`create_new`), and
@@ -2263,7 +2266,10 @@ VICTORY_MENU_S_RES=360
 
     #[test]
     fn controller_menu_mode_survives_startup_cleanup() {
-        assert!(KEPT.contains(&"VICTORY_MENU_PAD"));
+        for key in ["VICTORY_MENU_PAD", "VICTORY_DUALSENSE", "VICTORY_DS_TRIGGERS",
+            "VICTORY_DS_LIGHTBAR", "VICTORY_PROMPTS"] {
+            assert!(!stale_switch(key), "{key}");
+        }
         assert!(!KEPT.contains(&"VICTORY_MENU_ARGS"));
     }
 

@@ -2156,15 +2156,15 @@ mod binds {
         ("RT", "RT (SHOOT, ACCELERATE)"),
         ("LT", "LT (AIM, BRAKE)"),
         ("A", "A (CONFIRM)"),
-        ("B", "B (BACK)"),
-        ("X", "X"),
+        ("B", "B (CROUCH, BACK)"),
+        ("X", "X (RELOAD)"),
         ("Y", "Y (CAR IN OR OUT)"),
-        ("LB", "LB"),
-        ("RB", "RB"),
+        ("LB", "LB (EQUIPMENT)"),
+        ("RB", "RB (COVER)"),
         ("LS", "LEFT STICK CLICK"),
         ("RS", "RIGHT STICK CLICK"),
         ("Menu", "MENU"),
-        ("View", "VIEW"),
+        ("View", "VIEW (MAP)"),
         ("DpadUp", "D-PAD UP"),
         ("DpadDown", "D-PAD DOWN"),
         ("DpadLeft", "D-PAD LEFT"),
@@ -2189,6 +2189,10 @@ mod binds {
         /// The bindings in `file`, if it reads.
         pub(super) fn read(file: PathBuf) -> Option<Binds> {
             let text = std::fs::read_to_string(&file).ok()?;
+            let text = match victory_core::pad::current_keyboard_bindings(&text) {
+                std::borrow::Cow::Borrowed(_) => text,
+                std::borrow::Cow::Owned(updated) => updated,
+            };
             Some(Binds { file, text, at: 0, waiting: None })
         }
 
