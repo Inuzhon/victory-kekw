@@ -19663,7 +19663,8 @@ mod refresh_tests {
             let check = |round: usize, random: &mut Random, quiet: bool| {
                 for c in &carded {
                     if c.shadow.writes_pending() {
-                        let mut runs = usize::MAX;
+                        // The merge tracks the remaining credit in an i64.
+                        let mut runs = i64::MAX as usize;
                         assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs), "round {round}");
                     }
                 }
@@ -19785,7 +19786,7 @@ mod refresh_tests {
                 unsafe { ((big + (i * 211 + round) % 2700 * PAGE + 64) as *mut u8).write_volatile(round as u8) };
             }
             let started = std::time::Instant::now();
-            let mut runs = usize::MAX;
+            let mut runs = i64::MAX as usize;
             assert!(!copy.merge_under_writes(big, BIG, &mut runs));
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
             copy.take_dirty();

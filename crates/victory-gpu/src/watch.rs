@@ -78,25 +78,26 @@ impl Journal {
         before
     }
 
-    /// A GPU result is not a new CPU write. Keep its source view and the
-    /// last non-GPU write so a pending owner can distinguish an alias echo.
+    /// Keep a foreign landing visible until the copy has taken it. A later
+    /// landing through this view can touch a different part of the block.
     fn note_landing(&mut self, page: usize, parts: u16, now: u64, source: usize) -> u64 {
-        let cpu = self.gpu_landings.get(&page).map_or_else(
-            || self.written.get(&page).copied().unwrap_or(0), |entry| entry.2);
+        let previous = self.gpu_landings.get(&page).copied();
         let before = self.note(page, parts, now);
-        self.gpu_landings.insert(page, (source, now, cpu));
+        let cpu = previous.map_or(before, |landing| landing.cpu);
+        let foreign = if source != page { now } else { previous.map_or(0, |landing| landing.foreign) };
+        self.gpu_landings.insert(page, GpuLandings { latest: now, foreign, cpu });
         before
     }
 
     fn foreign_gpu_since(&self, page: usize, taken: u64) -> bool {
-        taken != 0 && self.gpu_landings.get(&page).is_some_and(|&(source, gpu, cpu)| {
-            source != page && gpu > taken && cpu <= taken
+        taken != 0 && self.gpu_landings.get(&page).is_some_and(|landing| {
+            landing.foreign > taken && landing.cpu <= taken
         })
     }
 
     fn gpu_only_since(&self, page: usize, taken: u64) -> bool {
-        taken != 0 && self.gpu_landings.get(&page).is_some_and(|&(_, gpu, cpu)| {
-            gpu > taken && cpu <= taken
+        taken != 0 && self.gpu_landings.get(&page).is_some_and(|landing| {
+            landing.latest > taken && landing.cpu <= taken
         })
     }
 
@@ -254,11 +255,18 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct GpuLandings {
+    latest: u64,
+    foreign: u64,
+    cpu: u64,
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
-    /// Page -> (GPU landing's source view page, landing epoch, last CPU epoch).
-    gpu_landings: BTreeMap<usize, (usize, u64, u64)>,
+    /// Page number → its last GPU landing, including an independently tracked foreign landing.
+    gpu_landings: BTreeMap<usize, GpuLandings>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -3275,16 +3283,15 @@ pub(crate) fn block_published(block: usize) -> bool {
     published(block * BLOCK, (block + 1) * BLOCK)
 }
 
-/// A guarded physical alias received only another view's GPU result since
-/// this copy took it. A title write opens the guards before its bytes change;
-/// an unrecorded write therefore makes this false as well.
+/// A guarded physical alias received a GPU result through another view since
+/// this copy took it, with no CPU stores since then. A title write opens the
+/// guards before its bytes change, so an unrecorded write makes this false too.
 pub(crate) fn foreign_gpu_landing(block: usize, taken: u64) -> bool {
     block_published(block) && journal().foreign_gpu_since(block, taken)
 }
 
-/// No CPU store since the reference, but one or more GPU landings. Unlike
-/// `foreign_gpu_landing`, this does not depend on which source a batched
-/// note lists last: the last CPU epoch is invariant under GPU note order.
+/// No CPU store and at least one GPU landing since the copy's reference.
+/// A landing through either view qualifies for the word-merge proof.
 pub(crate) fn gpu_only_landing(block: usize, taken: u64) -> Option<GpuLanding> {
     let j = journal();
     if !j.gpu_only_since(block, taken) { return None; }
@@ -4914,11 +4921,32 @@ mod parts_tests {
         j.note_landing(9, 1, 9, 7);
         assert!(!j.foreign_gpu_since(9, 4));
         assert!(j.foreign_gpu_since(9, 8));
-        // This view's own landing does not request an alias wait.
+        // The own landing does not advance the foreign epoch; a copy
+        // which took the earlier foreign write need not wait for an alias.
         j.note_landing(9, 1, 10, 9);
-        assert!(!j.foreign_gpu_since(9, 8));
+        assert!(j.foreign_gpu_since(9, 8));
+        assert!(!j.foreign_gpu_since(9, 9));
         assert!(j.gpu_only_since(9, 8));
         assert!(!j.gpu_only_since(9, 4), "GPU notes never erase the CPU write at 8");
+    }
+
+    #[test]
+    fn a_partial_own_landing_does_not_hide_an_older_alias_landing() {
+        let mut j = Journal {
+            written: BTreeMap::new(),
+            gpu_landings: BTreeMap::new(),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            ahead: Vec::new(), ahead_asked: 0, kept: false, sync_epochs: false,
+        };
+        j.note(9, WHOLE, 3);
+        j.note_landing(9, 0b0010, 5, 7);
+        j.note_landing(9, 0b0100, 6, 9);
+
+        // A copy taken at 4 is still missing the foreign write to a
+        // different part. A copy taken at 5 already includes it.
+        assert_eq!(j.parts_since(9, 4), 0b0110);
+        assert!(j.foreign_gpu_since(9, 4));
+        assert!(!j.foreign_gpu_since(9, 5));
     }
 
     #[test]
@@ -5907,6 +5935,51 @@ mod tests {
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
+    }
+
+    #[test]
+    fn pending_buffer_waits_after_partial_local_gpu_landing() {
+        use crate::shadow::Shadow;
+
+        let _one = one_view_test();
+        let (section, title, alias) = two_views(BLOCK);
+        crate::inplace::title_memory_section(section, BLOCK as u64, true);
+        for view in [title, alias] {
+            title_memory_remapped(view, BLOCK);
+            crate::inplace::title_memory_view(view, BLOCK, section, 0);
+        }
+        let mut own_cpu = vec![0; BLOCK];
+        let mut foreign_cpu = vec![0; BLOCK];
+        let own = Shadow::unbacked(title as u64, own_cpu.as_mut_ptr(), BLOCK as u64, true);
+        let foreign = Shadow::unbacked(alias as u64, foreign_cpu.as_mut_ptr(), BLOCK as u64, true);
+        own.update(title, BLOCK);
+        foreign.update(alias, BLOCK);
+        own.take_dirty();
+        foreign.take_dirty();
+
+        let different_part = KERNEL_PAGE;
+        let foreign_word = 0x1122_3344u32.to_ne_bytes();
+        let own_word = 0x5566_7788u32.to_ne_bytes();
+        own.writing(title, foreign_word.len());
+        let mut remaining = 32;
+        assert!(!own.merge_under_writes(title, foreign_word.len(), &mut remaining));
+
+        let mut notes = crate::land::Notes::default();
+        // SAFETY: the two arrays hold the complete fetched pieces until each
+        // call returns. Both pieces lie inside their mapped section views.
+        unsafe {
+            foreign.land_card(&[(0, foreign_word.len(), foreign_word.as_ptr() as usize)], 0, &mut notes);
+            notes.flush();
+            own.land_card(&[(different_part, different_part + own_word.len(), own_word.as_ptr() as usize)], 0, &mut notes);
+            notes.flush();
+        }
+        let settles = own.merge_under_writes(title, foreign_word.len(), &mut remaining);
+        let uploads = own.take_dirty();
+        crate::inplace::title_memory_section_gone(section);
+        drop_views(section, &[title, alias], BLOCK);
+
+        assert!(settles, "would upload the foreign GPU result in {uploads:?}");
+        assert!(uploads.is_empty());
     }
 
     /// The title wrote the pages of a guarded texture through another view
