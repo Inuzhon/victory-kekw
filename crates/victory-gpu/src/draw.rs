@@ -3112,6 +3112,17 @@ impl State {
                     {
                         self.skin_heap_base = values.get(8).copied();
                     }
+                    if !compute && stage.shader.hash.as_str() == crate::capture::material::PIXEL_SHADER
+                        && let Some(frame) = crate::capture::material::frame()
+                    {
+                        match self.material_binding(stage, values)
+                            .and_then(|binding| crate::capture::material::record(list, frame, binding))
+                        {
+                            Ok(Some(probe)) => list.keep_material_probe(probe),
+                            Ok(None) => {},
+                            Err(reason) => crate::capture::material::skipped(reason),
+                        }
+                    }
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
@@ -7014,6 +7025,47 @@ impl State {
                 "skinning buffer keeps WC copy-back (VICTORY_DIAG_SKIN_WRITEBACK)"
             );
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn material_binding(
+        &self,
+        stage: &crate::pipeline::host::Stage,
+        values: &[u32],
+    ) -> Result<crate::capture::material::Binding, &'static str> {
+        use crate::capture::material::{Binding, Slot};
+        let roots = self.roots_ref(false);
+        let stage = stage.translated();
+        // The shader reads the material SRV at u8+160 dwords and its row
+        // selector at byte 28 of the CBV at u9+56 dwords. Use the same host
+        // slots as the translated shader, including fresh descriptor tables.
+        let binding = |index: u32, dwords: u32| {
+            let data = stage.host.user_data.iter().find(|word| word.index == index && word.root == RootType::Table)?;
+            let Some(Root::Table(table)) = roots.get(usize::from(data.slot)) else { return None };
+            let byte_offset = dwords * 4;
+            let handle = table.checked_add(u64::from(byte_offset))?;
+            let heap = self.heap_of(handle)?;
+            let host = heap.host()?;
+            // Fresh tables use slots beyond the title range. The resource
+            // lookup below checks both title and dynamic slot bounds.
+            let slot = values.get(index as usize)?.checked_add(byte_offset)? >> 5;
+            let identity = Slot { heap: std::ptr::from_ref(heap) as usize, heap_id: host.id(), index: slot };
+            Some((crate::descriptor::view(handle)?, identity, host))
+        };
+        let (view, srv, host) = binding(8, 160).ok_or("material SRV unavailable")?;
+        let (shadow, base, bytes) = crate::descriptor::host::buffer_copy(&view).ok_or("material SRV has no shadow")?;
+        if host.shows(srv.index, &shadow.buffer) != Some(true) {
+            return Err("material host slot shows a different shadow");
+        }
+        let Some((View::Constant(address, size), cbv, host)) = binding(9, 56) else {
+            return Err("material selector CBV unavailable");
+        };
+        if size < 32 {
+            return Err("material selector CBV is too small");
+        }
+        let cbv_buffer = host.shown(cbv.index).ok_or("material selector host slot has no buffer")?;
+        let selector = address.checked_add(28).ok_or("material selector address overflow")?;
+        Ok(Binding { shadow, base, bytes, srv, selector, cbv, cbv_buffer })
     }
 
     #[cfg(feature = "diagnostics")]

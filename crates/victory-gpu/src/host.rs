@@ -4621,6 +4621,8 @@ struct Deferred {
     #[cfg(feature = "diagnostics")]
     dlss_capture: Vec<crate::capture::dlss::Pair>,
     #[cfg(feature = "diagnostics")]
+    material_probes: Vec<crate::capture::material::Probe>,
+    #[cfg(feature = "diagnostics")]
     gbuffer_capture: Vec<crate::capture::dlss::GBufferSample>,
     #[cfg(feature = "diagnostics")]
     gbuffer_depth: Option<crate::capture::dlss::DepthSample>,
@@ -4709,6 +4711,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         {
             self.dlss_capture.clear();
+            self.material_probes.clear();
             self.gbuffer_capture.clear();
             self.gbuffer_depth = None;
             self.gbuffer_pre_resolve = None;
@@ -7694,10 +7697,11 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     {
-        let (dlss, gbuffer, depth, pre_resolve, third_draw) = {
+        let (dlss, materials, gbuffer, depth, pre_resolve, third_draw) = {
             let mut deferred = list.deferred();
             (
                 std::mem::take(&mut deferred.dlss_capture),
+                std::mem::take(&mut deferred.material_probes),
                 std::mem::take(&mut deferred.gbuffer_capture),
                 deferred.gbuffer_depth.take(),
                 deferred.gbuffer_pre_resolve.take(),
@@ -7706,6 +7710,9 @@ fn read_backs(list: &HostList) {
         };
         for pair in dlss {
             crate::capture::dlss::finished(pair);
+        }
+        for material in materials {
+            material.finished();
         }
         crate::capture::dlss::finished_gbuffer(gbuffer);
         if let Some(sample) = depth {
@@ -10354,12 +10361,15 @@ impl Host {
         let _hot = crate::shadow::hot();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(feature = "diagnostics")]
-        if crate::capture::dlss::gbuffer_enabled() {
+        if crate::capture::dlss::track_submissions() || crate::capture::material::pending() {
             let queue = self.queue.as_raw() as usize;
             let selected_cbv_slots = own.as_ref().map(|plan| plan.selected_cbv_slots.as_slice()).unwrap_or_default();
             for (list, run) in runs.iter().enumerate() {
                 let order = crate::capture::dlss::Submission { number: this_submission, list, queue };
                 let mut deferred = run.deferred();
+                for material in &mut deferred.material_probes {
+                    material.submitted(order);
+                }
                 for pair in &mut deferred.dlss_capture {
                     pair.submitted(order);
                 }
@@ -12905,6 +12915,11 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn keep_dlss_capture(&self, pair: crate::capture::dlss::Pair) {
         self.deferred().dlss_capture.push(pair);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_material_probe(&self, probe: crate::capture::material::Probe) {
+        self.deferred().material_probes.push(probe);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -17480,7 +17495,12 @@ impl Host {
             );
             let called = crate::streamline::present_called(&presenting);
             #[cfg(feature = "diagnostics")]
-            crate::capture::dlss::present_boundary(frame, STARTED.load(Ordering::Acquire), self.queue.as_raw() as usize);
+            {
+                let last_submission = STARTED.load(Ordering::Acquire);
+                let queue = self.queue.as_raw() as usize;
+                crate::capture::dlss::present_boundary(frame, last_submission, queue);
+                crate::capture::material::present_boundary(frame, last_submission, queue);
+            }
             let shown = if let Some(own) = p.own.as_mut() {
                 own.hand(&self.queue, &p.swap_chain, &back, p.presents_tearing, frame);
                 windows::core::HRESULT(0)

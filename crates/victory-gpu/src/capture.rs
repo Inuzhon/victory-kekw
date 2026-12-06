@@ -14,6 +14,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 pub(crate) mod dlss;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod material;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -149,6 +151,41 @@ fn poll_f9(frame: u64) {
     }
 }
 
+/// The formatter in [`op`] runs outside the recorder lock. A slow caller can
+/// finish after calls for a newer Present. Keep each frame's line number and
+/// reopen its file in append mode only if this run already started it.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct OperationLogs {
+    open: Option<(u64, std::fs::File)>,
+    lines: std::collections::BTreeMap<u64, u64>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl OperationLogs {
+    fn append(&mut self, folder: &Path, frame: u64, list: usize, what: &str) -> io::Result<()> {
+        use std::io::Write;
+
+        let mut file = match self.open.take() {
+            Some((current, file)) if current == frame => file,
+            previous => {
+                drop(previous);
+                let path = folder.join(format!("frame-{frame}-ops.txt"));
+                if self.lines.contains_key(&frame) {
+                    std::fs::OpenOptions::new().append(true).open(path)?
+                } else {
+                    std::fs::File::create(path)?
+                }
+            }
+        };
+        let n = self.lines.entry(frame).or_default();
+        *n += 1;
+        let result = writeln!(file, "{n} list {list:#x} {what}");
+        self.open = Some((frame, file));
+        result
+    }
+}
+
 /// With a capture folder, for the frames [`listed`]: `what` is added to
 /// the frame's `frame-<n>-ops.txt`, one line per draw, dispatch, copy or
 /// drop in the order recorded (the title records on several threads, so
@@ -157,7 +194,6 @@ fn poll_f9(frame: u64) {
 /// stays empty.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
-    use std::io::Write;
     let frame = crate::queue::presented() + 1;
     if !listed(frame) {
         // Before the world: the last lines are kept, and written out when
@@ -191,19 +227,10 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let Some(folder) = folder() else {
         return;
     };
-    static FILE: std::sync::Mutex<Option<(u64, u64, std::fs::File)>> = std::sync::Mutex::new(None);
+    static LOGS: OnceLock<Mutex<OperationLogs>> = OnceLock::new();
     let what = what();
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    if file.as_ref().is_none_or(|f| f.0 != frame) {
-        let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
-            return;
-        };
-        *file = Some((frame, 0, made));
-    }
-    if let Some((_, n, f)) = file.as_mut() {
-        *n += 1;
-        let _ = writeln!(f, "{n} list {list:#x} {what}");
-    }
+    let mut logs = LOGS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    let _ = logs.append(folder, frame, list, &what);
 }
 
 /// The last lines of [`op`] before the world.
@@ -997,6 +1024,26 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn interleaved_operation_logs_keep_independent_sequences() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = folder.path().join("frame-42-ops.txt");
+        let second = folder.path().join("frame-45-ops.txt");
+        std::fs::write(&first, "previous run\n").unwrap();
+        std::fs::write(&second, "previous run\n").unwrap();
+
+        let mut logs = super::OperationLogs::default();
+        logs.append(folder.path(), 42, 0xa, "draw").unwrap();
+        logs.append(folder.path(), 45, 0xc, "dispatch").unwrap();
+        logs.append(folder.path(), 42, 0xb, "copy").unwrap();
+        logs.append(folder.path(), 45, 0xd, "draw").unwrap();
+        drop(logs);
+
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "1 list 0xa draw\n2 list 0xb copy\n");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "1 list 0xc dispatch\n2 list 0xd draw\n");
+    }
+
     #[test]
     fn each_capture_marker_selects_one_frame_and_queued_frames_stay_selected() {
         let requests = super::RequestedFrames::default();

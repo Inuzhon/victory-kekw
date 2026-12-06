@@ -2,6 +2,8 @@
 //! after evaluation. Set `VICTORY_DLSS_CAPTURE` to an existing folder and
 //! create `dlss.request` there after reaching the scene. The next 48 DLSS
 //! evaluations are selected, with at most two bursts per process.
+//! `VICTORY_DLSS_CAPTURE_DEPTH=1` adds the DLSS input's D32S8 depth plane
+//! to the same colour pair. It does not depend on a title G-buffer pass.
 //! `VICTORY_DLSS_CAPTURE_GBUFFER=1` also saves the first two matching skin
 //! render targets at the title's intermediate whole-texture copies.
 //! `VICTORY_DLSS_CAPTURE_GBUFFER_DEPTH=1` adds their depth plane after the
@@ -268,7 +270,7 @@ pub(crate) fn claim() -> bool {
         tracing::info!(frames = BURST, "DLSS capture: burst requested");
     }
     selection.remaining -= 1;
-    if gbuffer_enabled() {
+    if gbuffer_enabled() || dlss_depth_enabled() {
         PRESENT_LOG_UNTIL.fetch_max(crate::queue::presented().saturating_add(4), Relaxed);
     }
     true
@@ -304,7 +306,30 @@ fn copy_source(list: &HostList, texture: &ID3D12Resource, bytes_per_pixel: usize
     Some(Readback { buffer, footprint, bytes_per_pixel })
 }
 
-pub(crate) fn gbuffer_enabled() -> bool {
+fn dlss_depth_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_DLSS_CAPTURE_DEPTH"))
+}
+
+/// The caller has prepared the exact texture and state it will tag for DLSS.
+pub(crate) fn copy_dlss_depth(list: &HostList, texture: &ID3D12Resource, state: u32) -> Option<Readback> {
+    if !dlss_depth_enabled() {
+        return None;
+    }
+    let copy = DepthFootprint::new(texture)
+        .and_then(|footprint| footprint.copy(list, texture, D3D12_RESOURCE_STATES(state as i32)));
+    if copy.is_none() {
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| tracing::warn!("DLSS capture: the input depth plane could not be copied"));
+    }
+    copy
+}
+
+pub(crate) fn track_submissions() -> bool {
+    gbuffer_enabled() || (folder().is_some() && dlss_depth_enabled())
+}
+
+fn gbuffer_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| folder().is_some() && match Mode::from_env() {
         Mode::Full => crate::switch::on("VICTORY_DLSS_CAPTURE_GBUFFER"),
@@ -1239,33 +1264,9 @@ pub(crate) fn copy_gbuffer_depth(list: &HostList, probe: DepthProbe) {
         return;
     }
     let texture = &probe.texture.texture;
-    // SAFETY: the probe owns the live host resource and the list tracks it.
-    let desc = unsafe { texture.GetDesc() };
-    if !matches!(desc.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
-        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-        || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1
-        || !(1..=3840).contains(&desc.Width) || !(1..=2160).contains(&desc.Height)
-    {
+    let Some(footprint) = DepthFootprint::new(texture) else {
         return;
-    }
-    let Some(host) = crate::host::host_made() else { return };
-    let mut placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut total) = (0, 0, 0);
-    // SAFETY: the description is live. With one mip and one slice, subresource 0 is the depth plane.
-    unsafe {
-        host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut placed), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
     };
-    let footprint = placed.Footprint;
-    if !matches!(footprint.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_D32_FLOAT)
-        || footprint.Depth != 1 || u64::from(footprint.Width) != desc.Width || footprint.Height != desc.Height
-        || rows != desc.Height || ![desc.Width * 4, desc.Width * 8].contains(&row_bytes)
-        || row_bytes > u64::from(footprint.RowPitch) || total == u64::MAX
-        || total < placed.Offset + u64::from(footprint.RowPitch) * u64::from(desc.Height - 1) + row_bytes
-    {
-        return;
-    }
     {
         let mut selection = SELECTION.lock().unwrap_or_else(|e| e.into_inner());
         if selection.bursts != probe.burst || selection.remaining == 0 || selection.gbuffer_depths >= BURST {
@@ -1273,34 +1274,84 @@ pub(crate) fn copy_gbuffer_depth(list: &HostList, probe: DepthProbe) {
         }
         selection.gbuffer_depths += 1;
     }
-    // The title has ended DSV writes. Only move the depth plane, and leave the
-    // tracked shader-read state intact before the dispatch reads the texture.
-    let depth_barrier = |before, after| {
-        let mut barrier = crate::host::transition(texture, before, after);
-        // SAFETY: host::transition initialized the transition member.
-        unsafe { (*barrier.Anonymous.Transition).Subresource = 0 };
-        barrier
-    };
-    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    unsafe { crate::barstat::rb(&list.list, &[depth_barrier(SHADER_READ, copy)]) };
-    let readback = copy_source(list, texture, (row_bytes / desc.Width) as usize);
-    unsafe { crate::barstat::rb(&list.list, &[depth_barrier(copy, SHADER_READ)]) };
-    if let Some(readback) = readback
-        && readback.footprint.Offset == placed.Offset
-        && readback.footprint.Footprint.Format == footprint.Format
-        && readback.footprint.Footprint.RowPitch == footprint.RowPitch
-        && readback.footprint.Footprint.Depth == footprint.Depth
-        && readback.extent() == [footprint.Width, footprint.Height]
-    {
+    if let Some(readback) = footprint.copy(list, texture, SHADER_READ) {
         list.keep_gbuffer_depth(DepthSample {
             probe,
             readback,
-            source_format: desc.Format.0,
-            row_bytes,
+            source_format: footprint.source_format,
+            row_bytes: footprint.row_bytes,
             capture_order: CAPTURE_ORDER.fetch_add(1, Relaxed) + 1,
             near_present: crate::queue::presented() + 1,
             submission: None,
         });
+    }
+}
+
+struct DepthFootprint {
+    placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    row_bytes: u64,
+    source_format: i32,
+}
+
+impl DepthFootprint {
+    fn new(texture: &ID3D12Resource) -> Option<Self> {
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        if !matches!(desc.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+            || desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.DepthOrArraySize != 1
+            || !(1..=3840).contains(&desc.Width) || !(1..=2160).contains(&desc.Height)
+        {
+            return None;
+        }
+        let host = crate::host::host_made()?;
+        let mut placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut total) = (0, 0, 0);
+        // SAFETY: one mip and one slice make subresource 0 the depth plane.
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut placed), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
+        };
+        let footprint = placed.Footprint;
+        if !matches!(footprint.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_D32_FLOAT)
+            || footprint.Depth != 1 || u64::from(footprint.Width) != desc.Width || footprint.Height != desc.Height
+            || rows != desc.Height || ![desc.Width * 4, desc.Width * 8].contains(&row_bytes)
+            || row_bytes > u64::from(footprint.RowPitch) || total == u64::MAX
+            || total < placed.Offset + u64::from(footprint.RowPitch) * u64::from(desc.Height - 1) + row_bytes
+        {
+            return None;
+        }
+        Some(Self { placed, row_bytes, source_format: desc.Format.0 })
+    }
+
+    fn copy(&self, list: &HostList, texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Option<Readback> {
+        let footprint = self.placed.Footprint;
+        let depth_barrier = |before, after| {
+            let mut barrier = crate::host::transition(texture, before, after);
+            // SAFETY: host::transition initialized the transition member.
+            unsafe { (*barrier.Anonymous.Transition).Subresource = 0 };
+            barrier
+        };
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // Only the depth plane moves. Restore its state even if the buffer
+        // could not be allocated, before anything else reads the texture.
+        if state != copy {
+            // SAFETY: the caller holds the texture in this state on this open list.
+            unsafe { crate::barstat::rb(&list.list, &[depth_barrier(state, copy)]) };
+        }
+        let result = copy_source(list, texture, (self.row_bytes / u64::from(footprint.Width)) as usize);
+        if state != copy {
+            // SAFETY: the transition above moved this plane to COPY_SOURCE.
+            unsafe { crate::barstat::rb(&list.list, &[depth_barrier(copy, state)]) };
+        }
+        result.filter(|readback| {
+            readback.footprint.Offset == self.placed.Offset
+                && readback.footprint.Footprint.Format == footprint.Format
+                && readback.footprint.Footprint.RowPitch == footprint.RowPitch
+                && readback.footprint.Footprint.Depth == footprint.Depth
+                && readback.extent() == [footprint.Width, footprint.Height]
+        })
     }
 }
 
@@ -1383,12 +1434,18 @@ impl Submission {
     }
 }
 
-pub(crate) fn present_boundary(frame: u64, last_submission: u64, queue: usize) {
+/// Paired colour and depth captures retain the recent Present boundaries so
+/// another readback on the same queue can be matched by its submission.
+pub(super) fn paired_window(frame: u64) -> bool {
     let until = PRESENT_LOG_UNTIL.load(Relaxed);
+    until != 0 && frame <= until
+}
+
+pub(crate) fn present_boundary(frame: u64, last_submission: u64, queue: usize) {
     let window_boundary = matches!(Mode::from_env(), Mode::Region(_) | Mode::SlotsOnly(_))
         && SELECTION.lock().unwrap_or_else(|e| e.into_inner())
         .third_windows.iter().any(|&[first, last]| (first.saturating_sub(1)..=last).contains(&frame));
-    if window_boundary || (until != 0 && frame <= until) {
+    if window_boundary || paired_window(frame) {
         tracing::info!(frame, last_submission, queue = format_args!("{queue:#x}"), "DLSS capture: host present boundary");
     }
 }
@@ -1404,10 +1461,14 @@ pub(crate) struct Pair {
     pre_exposure: f32,
     input: Readback,
     output: Readback,
+    depth: Option<(Readback, bool)>,
 }
 
 impl Pair {
-    pub(crate) fn new(id: u64, render: [u32; 2], display: [u32; 2], pre_exposure: f32, input: Readback, output: Readback) -> Self {
+    pub(crate) fn new(
+        id: u64, render: [u32; 2], display: [u32; 2], pre_exposure: f32,
+        input: Readback, output: Readback, depth: Option<(Readback, bool)>,
+    ) -> Self {
         Self {
             id,
             near_present: crate::queue::presented() + 1,
@@ -1419,6 +1480,7 @@ impl Pair {
             pre_exposure,
             input,
             output,
+            depth,
         }
     }
 
@@ -1474,7 +1536,7 @@ struct ImageCapture {
     metadata: String,
     first: (&'static str, Vec<u8>),
     second: Option<(&'static str, Vec<u8>)>,
-    extra: Option<[(&'static str, Vec<u8>); 2]>,
+    extra: Vec<(&'static str, Vec<u8>)>,
     arguments: Option<[u8; MESH_ARGUMENT_BYTES]>,
 }
 
@@ -1526,13 +1588,24 @@ pub(crate) fn finished(pair: Pair) {
             metadata.push_str(&format!("capture_order={}\n", pair.capture_order));
             metadata.push_str(&submission.metadata());
         }
+        let mut extra = Vec::new();
+        if let Some((depth, inverted)) = &pair.depth {
+            let [width, height] = depth.extent();
+            match depth.pixels_prefix(4) {
+                Ok(pixels) => {
+                    metadata.push_str(&format!("depth={width}x{height}\ndepth_format=R32_FLOAT_LE\ndepth_inverted={inverted}\n"));
+                    extra.push(("depth.f32le", pixels));
+                }
+                Err(error) => tracing::warn!(id, %error, "DLSS capture: input depth readback failed"),
+            }
+        }
         publish(ImageCapture {
             stage: "dlss",
             id,
             metadata,
             first: ("in.rgba16f", pair.input.pixels()?),
             second: Some(("out.rgba16f", pair.output.pixels()?)),
-            extra: None,
+            extra,
             arguments: None,
         });
         Ok::<(), windows::core::Error>(())
@@ -1566,7 +1639,7 @@ pub(crate) fn finished_gbuffer(samples: Vec<GBufferSample>) {
             metadata,
             first: ("rt0.rgba8", rt0.readback.pixels()?),
             second: Some(("rt1.rgba8", rt1.readback.pixels()?)),
-            extra: None,
+            extra: Vec::new(),
             arguments: None,
         });
         Ok::<(), windows::core::Error>(())
@@ -1596,7 +1669,7 @@ pub(crate) fn finished_gbuffer_depth(sample: DepthSample) {
             // first four hold the depth in both supported layouts.
             first: ("depth.f32le", sample.readback.pixels_prefix(4)?),
             second: None,
-            extra: None,
+            extra: Vec::new(),
             arguments: None,
         });
         Ok::<(), windows::core::Error>(())
@@ -1628,7 +1701,7 @@ pub(crate) fn finished_gbuffer_pre_resolve(sample: PreResolveSample) {
             metadata,
             first: ("rt1.rgba8", sample.readback.pixels()?),
             second: None,
-            extra: None,
+            extra: Vec::new(),
             arguments: None,
         });
         Ok::<(), windows::core::Error>(())
@@ -1720,7 +1793,7 @@ pub(crate) fn finished_third_draw(sample: ThirdDrawSample) {
             metadata,
             first: ("before-rt0.rgba8", before_rt0.pixels()?),
             second: Some(("before-rt1.rgba8", before_rt1.pixels()?)),
-            extra: Some([("after-rt0.rgba8", after_rt0.pixels()?), ("after-rt1.rgba8", after_rt1.pixels()?)]),
+            extra: vec![("after-rt0.rgba8", after_rt0.pixels()?), ("after-rt1.rgba8", after_rt1.pixels()?)],
             arguments,
         });
         Ok::<(), windows::core::Error>(())
@@ -1732,7 +1805,7 @@ pub(crate) fn finished_third_draw(sample: ThirdDrawSample) {
 fn write_capture(folder: &Path, pair: &ImageCapture) -> io::Result<()> {
     let base = format!("{}-{:08}", pair.stage, pair.id);
     let second = pair.second.as_ref().map(|(suffix, pixels)| (*suffix, pixels.as_slice()));
-    let extra = pair.extra.iter().flatten().map(|(suffix, pixels)| (*suffix, pixels.as_slice()));
+    let extra = pair.extra.iter().map(|(suffix, pixels)| (*suffix, pixels.as_slice()));
     let arguments = pair.arguments.as_ref().map(|bytes| ("args.u32le", bytes.as_slice()));
     for (suffix, bytes) in [(pair.first.0, pair.first.1.as_slice())]
         .into_iter().chain(second).chain(extra).chain(arguments).chain([("txt", pair.metadata.as_bytes())])
@@ -1745,6 +1818,94 @@ fn write_capture(folder: &Path, pair: &ImageCapture) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_depth_readback_preserves_the_next_depth_clear() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("no D3D12 device; depth readback test skipped");
+            return;
+        };
+        if crate::switch::on("VICTORY_D3D12_DEBUG") {
+            assert!(host.device.cast::<ID3D12InfoQueue>().is_ok(), "D3D12 debug layer requested");
+        }
+
+        let [width, height] = [3u32, 2u32];
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let write = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        let mut depth = None;
+        // SAFETY: the default heap and description define a single-sample depth texture.
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, write, None, &mut depth).unwrap();
+        }
+        let depth: ID3D12Resource = depth.unwrap();
+        let dsv = host.dsv(&depth, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        }));
+        let footprint = DepthFootprint::new(&depth).expect("D32S8 depth footprint");
+        let list = host.new_list().unwrap();
+        let samples = [0.125f32, 0.75].map(|value| {
+            // SAFETY: this texture and view remain live until submission completes.
+            unsafe {
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, value, 35, None);
+                crate::barstat::rb(&list.list, &[crate::host::transition(&depth, write, SHADER_READ)]);
+            }
+            let readback = footprint.copy(&list, &depth, SHADER_READ).expect("DLSS input depth readback");
+            // SAFETY: the capture restored plane 0 and left plane 1 in SHADER_READ.
+            unsafe { crate::barstat::rb(&list.list, &[crate::host::transition(&depth, SHADER_READ, write)]) };
+            (value, readback)
+        });
+        list.close();
+        assert_eq!(host.log_messages(), None, "D3D12 rejected depth capture commands");
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None, "D3D12 rejected depth capture submission");
+        for (value, readback) in samples {
+            assert_eq!(readback.extent(), [width, height]);
+            assert_eq!(readback.pixels_prefix(4).unwrap(), value.to_le_bytes().repeat((width * height) as usize));
+        }
+    }
+
+    #[test]
+    fn input_depth_is_written_with_its_colour_pair() {
+        let folder = tempfile::tempdir().unwrap();
+        let depth = 0.125f32.to_le_bytes();
+        let pair = ImageCapture {
+            stage: "dlss",
+            id: 8,
+            metadata: "depth=1x1\ndepth_format=R32_FLOAT_LE\ndepth_inverted=true\n".to_owned(),
+            first: ("in.rgba16f", vec![0; 8]),
+            second: Some(("out.rgba16f", vec![1; 8])),
+            extra: vec![("depth.f32le", depth.to_vec())],
+            arguments: None,
+        };
+
+        write_capture(folder.path(), &pair).unwrap();
+
+        assert_eq!(std::fs::read(folder.path().join("dlss-00000008-in.rgba16f")).unwrap(), [0; 8]);
+        assert_eq!(std::fs::read(folder.path().join("dlss-00000008-out.rgba16f")).unwrap(), [1; 8]);
+        assert_eq!(std::fs::read(folder.path().join("dlss-00000008-depth.f32le")).unwrap(), depth);
+        assert_eq!(std::fs::read_to_string(folder.path().join("dlss-00000008-txt")).unwrap(), pair.metadata);
+    }
 
     #[test]
     fn early_capture_checks_ordinal_predecessors_and_render_targets() {

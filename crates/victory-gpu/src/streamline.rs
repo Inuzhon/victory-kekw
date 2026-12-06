@@ -2079,7 +2079,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     #[cfg(feature = "diagnostics")]
     let dlss_capture = if crate::capture::dlss::claim() {
         textures[COLOUR].as_ref().and_then(|(colour, state)| {
-            crate::capture::dlss::copy(host, up.resources[COLOUR].0, colour, *state)
+            let input = crate::capture::dlss::copy(host, up.resources[COLOUR].0, colour, *state)?;
+            let depth = textures[DEPTH].as_ref()
+                .and_then(|(texture, state)| crate::capture::dlss::copy_dlss_depth(host, texture, *state))
+                .map(|depth| (depth, camera.depth_inverted()));
+            Some((input, depth))
         })
     } else {
         None
@@ -2090,11 +2094,13 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     #[cfg(feature = "diagnostics")]
-    if let Some(input) = dlss_capture
+    if let Some((input, depth)) = dlss_capture
         && let Some((output, state)) = &textures[OUTPUT]
         && let Some(output) = crate::capture::dlss::copy(host, up.resources[OUTPUT].0, output, *state)
     {
-        host.keep_dlss_capture(crate::capture::dlss::Pair::new(id, camera.render, camera.output, up.pre_exposure, input, output));
+        host.keep_dlss_capture(crate::capture::dlss::Pair::new(
+            id, camera.render, camera.output, up.pre_exposure, input, output, depth,
+        ));
     }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
