@@ -181,6 +181,11 @@ fn clean_path(tail: &[u16]) -> Option<(Vec<&[u16]>, bool)> {
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    let host = translate_drive(path)?;
+    Some(super::dstorage::redirect_model_archive(&host).unwrap_or(host))
+}
+
+fn translate_drive(path: &[u16]) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),

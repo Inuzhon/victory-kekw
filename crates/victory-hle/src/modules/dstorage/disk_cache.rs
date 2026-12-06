@@ -15,8 +15,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use victory_trace::tracy::streaming::{self, Count, Peak, Resident};
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetDiskFreeSpaceExW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FILE_BASIC_INFO, FileBasicInfo, GetDiskFreeSpaceExW, GetFileInformationByHandleEx,
 };
 
 pub(super) type Key = blake3::Hash;
@@ -84,12 +83,8 @@ pub(super) fn open(dir: PathBuf) {
 /// replaced package or a different installed copy from inheriting its blocks.
 pub(super) fn file_id(file: &File, name: &str) -> Option<Key> {
     CACHE.get()?;
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    let information = super::file_information(file)?;
     let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: the File owns the live handle and information is writable.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
-        return None;
-    }
     // A mod installer can preserve the original last-write time. The
     // filesystem's change time identifies the edit in that case as well.
     // SAFETY: the File is live and the buffer has the size of FILE_BASIC_INFO.

@@ -210,10 +210,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let prompt_patch = prompt_patch::for_file(&kept, &file);
+    let model_archive = model_patches::for_file(&kept, &file);
     let disk_identity = if prompt_patch.is_none() { disk_cache::file_id(&file, &kept) } else { None };
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, path, name: kept.clone(), prompt_patch, disk_identity };
+    let file = File { files, path, name: kept.clone(), prompt_patch, model_archive, disk_identity };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -424,6 +425,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 mod prompt_patch;
 pub use prompt_patch::install as install_playstation_prompts;
+mod model_patches;
+pub use model_patches::install as install_model_patches;
+pub(super) use model_patches::redirect_archive as redirect_model_archive;
 
 struct File {
     files: Files,
@@ -434,6 +438,16 @@ struct File {
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+    model_archive: Option<std::sync::Arc<model_patches::Archive>>,
+}
+
+fn file_information(file: &std::fs::File) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the File owns the live handle and information is writable.
+    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } != 0).then_some(information)
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -2458,10 +2472,22 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
-    if options & (ZLIB | BCPACK) == 0 {
-        if request.source_size > request.destination_size {
-            return Err(fail(E_INVALIDARG, "source larger than destination"));
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    if !compressed && request.source_size > request.destination_size {
+        return Err(fail(E_INVALIDARG, "source larger than destination"));
+    }
+    if options & MEMORY_SOURCE == 0 && bc == 0 {
+        // SAFETY: this is a file-source request with a non-null held file instance.
+        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        if let Some(bytes) = file.model_archive.as_ref().and_then(|archive| archive.replacement(request)) {
+            landed();
+            return into_destination(request, bytes.len(), |out| {
+                out.copy_from_slice(bytes);
+                Ok(bytes.len())
+            }).map_err(|hr| fail(hr, "copying model replacement"));
         }
+    }
+    if !compressed {
         let size = request.source_size as usize;
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
@@ -3222,6 +3248,110 @@ mod tests {
             assert_eq!(&out[..3], b"abc");
             assert_eq!(&out[3..], &[sentinel; 5]);
         }
+    }
+
+    #[test]
+    fn model_replacements_only_override_the_matching_file_request() {
+        use victory_mods::models::{Block, Codec};
+
+        let packed = compress_zlib(b"stock body");
+        let Some(home) = std::env::var_os("VICTORY_MODEL_TEST_HOME") else {
+            // The archive map is process-wide. Set it in an isolated test
+            // process, with a profile and catalogue like a normal launch.
+            let dir = tempfile::tempdir().unwrap();
+            let game = dir.path().join("game");
+            let profile = dir.path().join("profile");
+            let layout = victory_mods::Layout::at(&profile, dir.path());
+            let package = layout.root.join("models/Tesla");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::create_dir(&game).unwrap();
+            std::fs::write(game.join("vehicles.rpf"), &packed).unwrap();
+            std::fs::write(package.join("body.bin"), b"Tesla body").unwrap();
+            std::fs::write(package.join("model.json"), format!(r#"{{
+                "version":1,"game_blake3":"test-build","archive":"vehicles.rpf","blocks":[{{
+                "offset":0,"source_bytes":{},"codec":"zlib","original_blake3":"{}","file":"body.bin"}}]
+            }}"#, packed.len(), blake3::hash(&packed))).unwrap();
+            let replacement = layout.root.join("models/Roadster");
+            std::fs::create_dir(&replacement).unwrap();
+            std::fs::write(replacement.join("model.json"), r#"{
+                "version":2,"game_blake3":"test-build","archive":"levels.rpf","patched_archive":"levels.rpf"
+            }"#).unwrap();
+            let mut rpf = [0; 74];
+            rpf[..4].copy_from_slice(b"9FPR");
+            rpf[64..].copy_from_slice(b"stock body");
+            std::fs::write(game.join("levels.rpf"), rpf).unwrap();
+            rpf[64..].copy_from_slice(b"Tesla body");
+            std::fs::write(replacement.join("levels.rpf"), rpf).unwrap();
+
+            let mut catalog = victory_mods::Catalog::discover(layout).unwrap();
+            assert_eq!(catalog.packages.len(), 2);
+            for model in 0..catalog.packages.len() {
+                assert!(!catalog.packages[model].enabled);
+                catalog.set_enabled(model, true).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modules::dstorage::tests::model_replacements_only_override_the_matching_file_request", "--nocapture"])
+                .env("VICTORY_MODEL_TEST_HOME", dir.path())
+                .env("VICTORY_HOME", profile)
+                .output().unwrap();
+            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+
+        let game = std::path::PathBuf::from(home).join("game");
+        let path = game.join("vehicles.rpf");
+        let mut archive = model_patches::Archive::new(&path).unwrap();
+        let block = |original_blake3| Block {
+            offset: 0,
+            source_bytes: packed.len() as u32,
+            codec: Codec::Zlib,
+            original_blake3,
+            replacement: b"Tesla body".to_vec(),
+        };
+        assert!(archive.add(vec![block(blake3::hash(b"other file").to_hex().to_string())]).is_err());
+        let original = blake3::hash(&packed).to_hex().to_string();
+        archive.add(vec![block(original.clone())]).unwrap();
+        assert!(archive.add(vec![block(original)]).is_err());
+        drop(archive);
+
+        install_model_patches(&game, "test-build");
+        let file = open(&path);
+        let mut exact = [0; 10];
+        let patched = request(ZLIB, exact.as_mut_ptr().cast(), exact.len(), file, 0, packed.len());
+        execute(&patched, || ()).unwrap();
+        assert_eq!(&exact, b"Tesla body");
+
+        let mut wider = [0xAA; 11];
+        let other_size = request(ZLIB, wider.as_mut_ptr().cast(), wider.len(), file, 0, packed.len());
+        execute(&other_size, || ()).unwrap();
+        assert_eq!(&wider[..10], b"stock body");
+        assert_eq!(wider[10], 0xAA);
+
+        let mut raw = vec![0; packed.len()];
+        let other_codec = request(0, raw.as_mut_ptr().cast(), raw.len(), file, 0, packed.len());
+        execute(&other_codec, || ()).unwrap();
+        assert_eq!(raw, packed);
+        assert_eq!(std::fs::read(path).unwrap(), packed);
+        assert_eq!(release(file.cast::<Instance<File>>()), 0);
+
+        let other_dir = game.join("other");
+        std::fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join("vehicles.rpf");
+        std::fs::write(&other, &packed).unwrap();
+        let file = open(&other);
+        let other_file = request(ZLIB, exact.as_mut_ptr().cast(), exact.len(), file, 0, packed.len());
+        execute(&other_file, || ()).unwrap();
+        assert_eq!(&exact, b"stock body");
+        assert_eq!(release(file.cast::<Instance<File>>()), 0);
+
+        crate::modules::files::mount_at('G', &game);
+        let file = open(std::path::Path::new(r"G:/LEVELS.RPF"));
+        let patched = request(0, exact.as_mut_ptr().cast(), exact.len(), file, 64, exact.len());
+        execute(&patched, || ()).unwrap();
+        assert_eq!(&exact, b"Tesla body");
+        assert_eq!(&std::fs::read(game.join("levels.rpf")).unwrap()[64..], b"stock body");
+        assert_eq!(release(file.cast::<Instance<File>>()), 0);
     }
 
     #[test]

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::models::MANIFEST;
+
 pub const LUA_DLL: &str = "victory_mods_lua.dll";
 
 #[derive(Clone, Debug)]
@@ -92,6 +94,7 @@ impl Layout {
 pub enum Kind {
     Lua,
     Native,
+    Model,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +110,8 @@ pub struct Package {
 struct Profile {
     version: u32,
     disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    enabled_models: BTreeSet<String>,
 }
 
 impl Profile {
@@ -126,6 +131,7 @@ impl Profile {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self {
                 version: 1,
                 disabled: BTreeSet::new(),
+                enabled_models: BTreeSet::new(),
             }),
             Err(error) => Err(error).with_context(|| format!("opening {}", file.display())),
         }
@@ -223,6 +229,23 @@ impl Catalog {
         // Preserve the ABI's native owner order. The Lua engine sorts its own files.
         let lua_count = packages.iter().take_while(|p| p.kind == Kind::Lua).count();
         packages[..lua_count].sort_by_key(|p| p.name.to_lowercase());
+        let mut model_paths = entries(&layout.root.join("models"))?;
+        model_paths.sort_by_key(|path| path.to_string_lossy().to_lowercase());
+        for path in model_paths {
+            if !path.is_dir() || !path.join(MANIFEST).is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()).map(str::to_owned) {
+                let id = format!("model/{}", name.to_lowercase());
+                packages.push(Package {
+                    enabled: profile.enabled_models.contains(&id),
+                    id,
+                    name,
+                    kind: Kind::Model,
+                    path,
+                });
+            }
+        }
         Ok(Self {
             layout,
             packages,
@@ -255,10 +278,15 @@ impl Catalog {
             .open(root.join("profile.lock"))?;
         lock.lock()?;
         let mut profile = Profile::read(root)?;
-        if enabled {
-            profile.disabled.remove(&package.id);
+        let (choices, record) = if package.kind == Kind::Model {
+            (&mut profile.enabled_models, enabled)
         } else {
-            profile.disabled.insert(package.id.clone());
+            (&mut profile.disabled, !enabled)
+        };
+        if record {
+            choices.insert(package.id.clone());
+        } else {
+            choices.remove(&package.id);
         }
         let mut temp = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer_pretty(&mut temp, &profile)?;

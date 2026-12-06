@@ -107,7 +107,7 @@ impl Session {
             Some(value) => bail!("unknown SCRIPT_HOOK mode {value}"),
         };
         let catalog = Catalog::discover(Layout::current()?)?;
-        let enabled = || catalog.packages.iter().filter(|pkg| pkg.enabled);
+        let enabled = || catalog.packages.iter().filter(|pkg| pkg.enabled && pkg.kind != Kind::Model);
         if mode == Mode::Tick && mcp.is_none() && observer.is_none() && enabled().next().is_none() {
             ensure!(
                 setting.is_none(),

@@ -1,6 +1,7 @@
-//! Palmhook-compatible Lua packages and native companions selected by the player.
+//! Lua packages, native companions and model replacements selected by the player.
 mod catalog;
 pub use catalog::{Catalog, Kind, Layout, Package};
+pub mod models;
 
 #[cfg(windows)]
 pub mod input;
