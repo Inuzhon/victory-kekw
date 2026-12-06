@@ -354,8 +354,17 @@ impl AvatarProbe {
     }
 
     fn find_player(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
-        if self.elapsed(timer) > 60_000 {
-            self.blocked(host, timer, "no_player", "no protagonist appeared within 60 s");
+        if self.elapsed(timer) > 120_000 {
+            self.blocked(host, timer, "no_player", "no protagonist appeared within 120 s");
+            return;
+        }
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(true) {
+            return;
+        }
+        if game
+            .predicate(Native::IsCinematicCamRendering)
+            .unwrap_or(false)
+        {
             return;
         }
         let ped = match game.player_ped_id() {
@@ -391,18 +400,22 @@ impl AvatarProbe {
             .get_player_index()
             .and_then(|index| game.get_player_character_name_hash(index))
             .ok();
-        let at = game.get_entity_coords(ped).ok();
+        let at = match game.get_entity_coords(ped) {
+            Ok(at) if at.x.abs() > 1.0 || at.y.abs() > 1.0 => at,
+            _ => return,
+        };
         self.event(
             host,
             timer,
             "player",
             &format!(
-                "\"ped\":{},\"character\":{},\"position\":{},\"loading\":{}",
+                "\"ped\":{},\"character\":{},\"position\":{},\"loading\":{},\"cinematic\":{}",
                 ped.host_token(),
                 self.player_character
                     .map_or_else(|| "null".to_string(), |hash| hash.to_string()),
-                at.map_or_else(|| "null".to_string(), position_json),
+                position_json(at),
                 game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false),
+                game.predicate(Native::IsCinematicCamRendering).unwrap_or(false),
             ),
         );
         self.route.clear();
@@ -410,6 +423,9 @@ impl AvatarProbe {
     }
 
     fn record(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false) {
+            return;
+        }
         let at = match game.get_entity_coords(self.player) {
             Ok(at) => at,
             Err(error) => {
@@ -422,7 +438,21 @@ impl AvatarProbe {
                 return;
             }
         };
+        if at.x.abs() <= 1.0 && at.y.abs() <= 1.0 {
+            return;
+        }
         let heading = game.get_entity_heading(self.player).unwrap_or(0.0);
+        if let Some(last) = self.route.last()
+            && distance(last.position, [at.x, at.y, at.z]) > 100.0
+        {
+            self.event(
+                host,
+                timer,
+                "route_reset",
+                &format!("\"from\":{},\"to\":{}", position_array_json(last.position), position_json(at)),
+            );
+            self.route.clear();
+        }
         self.route.push(Sample {
             position: [at.x, at.y, at.z],
             heading,
@@ -435,7 +465,25 @@ impl AvatarProbe {
             self.blocked(host, timer, "empty_route", "the player produced fewer than two samples");
             return;
         }
-        let distance = route_distance(&self.route);
+        let mut distance = route_distance(&self.route);
+        if distance < 1.0 {
+            let first = self.route[0];
+            self.route = synthetic_route(first);
+            distance = route_distance(&self.route);
+            self.event(
+                host,
+                timer,
+                "route_synthetic",
+                &format!(
+                    "\"reason\":\"recorded player stood still\",\"samples\":{},\"distance_m\":{distance:.3}",
+                    self.route.len()
+                ),
+            );
+        }
+        if distance > 1_000.0 {
+            self.blocked(host, timer, "route_invalid", "the recorded route exceeds 1 km; the player likely loaded or teleported");
+            return;
+        }
         let first = self.route[0];
         let last = self.route[self.route.len() - 1];
         self.event(
@@ -455,6 +503,9 @@ impl AvatarProbe {
     }
 
     fn spawn(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false) {
+            return;
+        }
         if let Some((hash, character)) = self.character {
             // ForceSpawnPerschar can return no ped for a few frames.
             let ped = game
@@ -582,7 +633,11 @@ impl AvatarProbe {
     }
 
     fn walk(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false) {
+            return;
+        }
         if !self.entity_alive(game, host, timer, "walk") {
+            self.retry_avatar(host, timer);
             return;
         }
         let walking = game
@@ -625,7 +680,11 @@ impl AvatarProbe {
     }
 
     fn replay(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false) {
+            return;
+        }
         if !self.entity_alive(game, host, timer, "replay") {
+            self.retry_avatar(host, timer);
             return;
         }
         let index = self.replay_index.min(self.route.len() - 1);
@@ -678,7 +737,11 @@ impl AvatarProbe {
     }
 
     fn stop(&mut self, game: &mut NativeContext<'_>, host: &Host, timer: u32) {
+        if game.predicate(Native::GetIsLoadingScreenActive).unwrap_or(false) {
+            return;
+        }
         if !self.entity_alive(game, host, timer, "stop") {
+            self.retry_avatar(host, timer);
             return;
         }
         if self.elapsed(timer) < self.config.stop_ms {
@@ -796,23 +859,52 @@ impl AvatarProbe {
         match game.does_entity_exist(self.ped) {
             Ok(true) => true,
             Ok(false) => {
-                self.blocked(
+                self.event(
                     host,
                     timer,
                     "entity_vanished",
-                    &format!("the avatar no longer exists during {phase}"),
+                    &format!("\"phase\":\"{}\"", json_escape(phase)),
                 );
                 false
             }
             Err(error) => {
-                self.blocked(
+                self.event(
                     host,
                     timer,
                     "entity_query_failed",
-                    &format!("DOES_ENTITY_EXIST during {phase}: {error}"),
+                    &format!(
+                        "\"phase\":\"{}\",\"detail\":\"{}\"",
+                        json_escape(phase),
+                        json_escape(&error.to_string())
+                    ),
                 );
                 false
             }
+        }
+    }
+
+    fn retry_avatar(&mut self, host: &Host, timer: u32) {
+        self.character = None;
+        self.ped = EntityRef::NONE;
+        if self.candidate < self.candidates.len() {
+            self.event(
+                host,
+                timer,
+                "avatar_retry",
+                &format!(
+                    "\"next\":{:#010x},\"remaining\":{}",
+                    self.candidates[self.candidate],
+                    self.candidates.len() - self.candidate
+                ),
+            );
+            self.enter(Phase::Spawn, timer);
+        } else {
+            self.blocked(
+                host,
+                timer,
+                "avatar_vanished",
+                "every candidate disappeared after placement; the game owns or unloads these characters",
+            );
         }
     }
 }
@@ -853,6 +945,37 @@ fn ahead(sample: Sample, metres: f32) -> [f32; 3] {
         sample.position[1] + radians.cos() * metres,
         sample.position[2],
     ]
+}
+
+fn synthetic_route(first: Sample) -> Vec<Sample> {
+    // A square with four right turns, so the replay still exercises heading
+    // changes and a stop when the story scene does not let the player walk.
+    let mut route = Vec::new();
+    let mut position = first.position;
+    let mut heading = first.heading;
+    for (turn, metres) in [(0.0, 6.0), (-90.0, 4.0), (-90.0, 6.0), (-90.0, 4.0)] {
+        heading = (heading + turn).rem_euclid(360.0);
+        let start = Sample {
+            position,
+            heading,
+            timer: first.timer,
+        };
+        let end = ahead(start, metres);
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            route.push(Sample {
+                position: [
+                    position[0] + (end[0] - position[0]) * t,
+                    position[1] + (end[1] - position[1]) * t,
+                    position[2] + (end[2] - position[2]) * t,
+                ],
+                heading,
+                timer: first.timer + route.len() as u32 * 100,
+            });
+        }
+        position = end;
+    }
+    route
 }
 
 fn route_distance(route: &[Sample]) -> f32 {
