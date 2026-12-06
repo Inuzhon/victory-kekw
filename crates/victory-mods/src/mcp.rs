@@ -11,8 +11,8 @@ use palmhook::{EntityRef, Native, NativeContext, NativeError, Vector3};
 use palmhook_host::{CompanionSource, abi};
 use crate::PoseObserver;
 use victory_mcp::{
-    GameTick, PlayerCommand, PlayerPose, PlayerReply, StartPermit, TeleportReport, TeleportState,
-    TeleportTarget, ToolError, ToolResult,
+    GameClock, GameTick, PlayerCommand, PlayerPose, PlayerReply, StartPermit, TeleportReport, TeleportState,
+    TeleportTarget, TimeReport, ToolError, ToolResult,
 };
 
 struct TickClients {
@@ -98,6 +98,20 @@ impl Mod for Mcp {
                         teleport.publish(queue);
                     }
                     Ok(PlayerReply::Teleport(report))
+                }
+                PlayerCommand::Clock => clock(game).map(PlayerReply::Clock),
+                PlayerCommand::TimeSet { target } => {
+                    if !host.mutation_allowed() {
+                        return Err(ToolError::new("time_set_disabled", "Launch the game with the Palmhook mutation switch VI_COMPANION_MUTATION=1."));
+                    }
+                    let before = clock(game)?;
+                    permit.begin()?;
+                    game.set_clock_time(i32::from(target.hours), i32::from(target.minutes), i32::from(target.seconds))
+                        .map_err(native_error)?;
+                    if let Some(paused) = target.paused {
+                        game.pause_clock(paused).map_err(native_error)?;
+                    }
+                    Ok(PlayerReply::TimeSet(TimeReport { requested: target, before, after: clock(game)? }))
                 }
             });
         }
@@ -241,6 +255,22 @@ fn pose(game: &mut NativeContext<'_>, player: EntityRef, game_time_ms: u32) -> T
 
 fn collision_loaded(game: &mut NativeContext<'_>, player: EntityRef) -> ToolResult<bool> {
     game.entity_predicate(Native::HasCollisionLoadedAroundEntity, player).map_err(native_error)
+}
+
+/// The in-game clock, as the title reports it on this tick.
+fn clock(game: &mut NativeContext<'_>) -> ToolResult<GameClock> {
+    let read = |game: &mut NativeContext<'_>| {
+        Ok(GameClock {
+            hours: game.get_clock_hours()?,
+            minutes: game.get_clock_minutes()?,
+            seconds: game.int_query(Native::GetClockSeconds)?,
+            day_of_month: game.int_query(Native::GetClockDayOfMonth)?,
+            month: game.int_query(Native::GetClockMonth)?,
+            year: game.int_query(Native::GetClockYear)?,
+            day_of_week: game.int_query(Native::GetClockDayOfWeek)?,
+        })
+    };
+    read(game).map_err(native_error)
 }
 
 fn horizontal_error(pose: PlayerPose, target: TeleportTarget) -> f32 {

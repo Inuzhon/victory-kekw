@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{GameScreenshot, TeleportTarget, Tool, ToolError, ToolResult, pipe};
+use crate::{GameScreenshot, TeleportTarget, TimeTarget, Tool, ToolError, ToolResult, pipe};
 
 const TICK_TIMEOUT: Duration = Duration::from_millis(900);
 
@@ -28,9 +28,31 @@ pub struct PlayerPose {
     pub game_time_ms: u32,
 }
 
+/// The in-game clock, as the title reports it on a script tick.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct GameClock {
+    pub hours: i32,
+    pub minutes: i32,
+    pub seconds: i32,
+    pub day_of_month: i32,
+    pub month: i32,
+    pub year: i32,
+    pub day_of_week: i32,
+}
+
+/// What a time change asked for, and the clock before and after it.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct TimeReport {
+    pub requested: TimeTarget,
+    pub before: GameClock,
+    pub after: GameClock,
+}
+
 pub enum PlayerCommand {
     Pose,
     Teleport { ticket: u64, target: TeleportTarget },
+    Clock,
+    TimeSet { target: TimeTarget },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -65,6 +87,8 @@ impl TeleportState {
 pub enum PlayerReply {
     Pose(PlayerPose),
     Teleport(TeleportReport),
+    Clock(GameClock),
+    TimeSet(TimeReport),
 }
 
 const QUEUED: u8 = 0;
@@ -211,6 +235,8 @@ fn dispatch(
             }
         })),
         Tool::PlayerPose => (PlayerCommand::Pose, None),
+        Tool::GameClock => (PlayerCommand::Clock, None),
+        Tool::GameTimeSet(target) => (PlayerCommand::TimeSet { target: target.validate()? }, None),
         Tool::TeleportStatus { ticket } => {
             let report = tick.last_teleport.lock().unwrap_or_else(|error| error.into_inner())
                 .as_ref().filter(|report| report.ticket == ticket).cloned();

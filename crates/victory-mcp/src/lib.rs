@@ -13,8 +13,8 @@ mod pipe;
 
 #[cfg(windows)]
 pub use bridge::{
-    Bridge, GameInfo, GameTick, PlayerCommand, PlayerPose, PlayerReply, StartPermit,
-    TeleportReport, TeleportState,
+    Bridge, GameClock, GameInfo, GameTick, PlayerCommand, PlayerPose, PlayerReply, StartPermit,
+    TeleportReport, TeleportState, TimeReport,
 };
 
 pub const DEFAULT_INSTANCE: &str = "play";
@@ -28,6 +28,8 @@ pub enum Tool {
     PlayerTeleport(TeleportTarget),
     TeleportStatus { ticket: u64 },
     GameScreenshot,
+    GameClock,
+    GameTimeSet(TimeTarget),
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +58,28 @@ impl TeleportTarget {
             return Err(ToolError::new("invalid_target", "Supply three finite world coordinates and a heading from 0 to 360 degrees."));
         }
         Ok(Self { heading_degrees: self.heading_degrees.rem_euclid(360.0), ..self })
+    }
+}
+
+/// What `game_time_set` asks for: the time of day, and whether the clock runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeTarget {
+    pub hours: u8,
+    pub minutes: u8,
+    #[serde(default)]
+    pub seconds: u8,
+    /// `Some(true)` stops the clock, `Some(false)` starts it again; `None` leaves it as it is.
+    #[serde(default)]
+    pub paused: Option<bool>,
+}
+
+impl TimeTarget {
+    pub fn validate(self) -> ToolResult<Self> {
+        if self.hours > 23 || self.minutes > 59 || self.seconds > 59 {
+            return Err(ToolError::new("invalid_time", "Supply hours 0-23 and minutes and seconds 0-59."));
+        }
+        Ok(self)
     }
 }
 

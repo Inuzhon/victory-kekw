@@ -5,7 +5,6 @@ use std::io::{self, BufRead, Read, Write};
 
 use serde_json::{Value, json};
 use victory_mcp::{TeleportTarget, Tool, ToolResult};
-
 const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
@@ -43,6 +42,14 @@ fn tools() -> Value {
             json!({"ticket": {"type": "integer", "minimum": 1}}), json!(["ticket"]), true),
         tool("game_screenshot", "Save the next rendered VIctory game frame as a local PNG. Returns the path, frame number and size in pixels.",
             json!({}), json!([]), false),
+        tool("game_clock", "Read the in-game clock on the game script tick: time of day and date.",
+            json!({}), json!([]), true),
+        tool("game_time_set", "Set the in-game time of day and, if asked, stop or start the clock. Returns the clock before and after. Needs VI_COMPANION_MUTATION=1 in the game.",
+            json!({"hours": {"type": "integer", "minimum": 0, "maximum": 23},
+                "minutes": {"type": "integer", "minimum": 0, "maximum": 59},
+                "seconds": {"type": "integer", "minimum": 0, "maximum": 59},
+                "paused": {"type": "boolean", "description": "true stops the clock, false starts it again; leave out to keep it as it is"}}),
+            json!(["hours", "minutes"]), false),
     ]})
 }
 
@@ -54,6 +61,8 @@ fn call_tool(params: &Value, backend: &mut impl FnMut(Tool) -> ToolResult<Value>
         "game_status" if empty => Tool::GameStatus,
         "player_pose" if empty => Tool::PlayerPose,
         "game_screenshot" if empty => Tool::GameScreenshot,
+        "game_clock" if empty => Tool::GameClock,
+        "game_time_set" => Tool::GameTimeSet(serde_json::from_value(args?.clone()).ok()?),
         "player_teleport" => Tool::PlayerTeleport(serde_json::from_value(args?.clone()).ok()?),
         "teleport_status" => {
             let args = args?.as_object()?;

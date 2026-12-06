@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use victory_mcp::{Bridge, GameInfo, GameScreenshot, PlayerCommand, PlayerPose, PlayerReply, TeleportReport, TeleportState, ToolError};
+use victory_mcp::{Bridge, GameClock, GameInfo, GameScreenshot, PlayerCommand, PlayerPose, PlayerReply, TeleportReport, TeleportState, TimeReport, ToolError};
 
 struct Mcp {
     child: Child,
@@ -141,6 +141,20 @@ fn legacy_client_follows_a_bridge_and_reads_on_the_game_tick() {
                         last_teleport = Some(report.clone());
                         Ok(PlayerReply::Teleport(report))
                     }
+                    PlayerCommand::Clock => Ok(PlayerReply::Clock(GameClock {
+                        hours: 21, minutes: 5, seconds: 30, day_of_month: 6, month: 12, year: 2026, day_of_week: 0,
+                    })),
+                    PlayerCommand::TimeSet { target } => {
+                        permit.begin()?;
+                        let before = GameClock {
+                            hours: 21, minutes: 5, seconds: 30, day_of_month: 6, month: 12, year: 2026, day_of_week: 0,
+                        };
+                        let after = GameClock {
+                            hours: i32::from(target.hours), minutes: i32::from(target.minutes), seconds: i32::from(target.seconds),
+                            ..before
+                        };
+                        Ok(PlayerReply::TimeSet(TimeReport { requested: target, before, after }))
+                    }
                 });
                 thread::sleep(Duration::from_millis(5));
             }
@@ -151,6 +165,25 @@ fn legacy_client_follows_a_bridge_and_reads_on_the_game_tick() {
         assert_eq!(pose["position"], json!([10.5, 20.25, 30.0]));
         assert_eq!(pose["heading_degrees"], 90.0);
         assert_eq!(pose["game_time_ms"], 1234);
+        let clock = mcp.tool("game_clock");
+        assert_eq!(clock["hours"], 21);
+        assert_eq!(clock["minutes"], 5);
+        assert_eq!(clock["seconds"], 30);
+        assert_eq!(clock["day_of_month"], 6);
+        assert_eq!(clock["month"], 12);
+        assert_eq!(clock["year"], 2026);
+        assert_eq!(clock["day_of_week"], 0);
+        let invalid_time = mcp.tool_args("game_time_set", json!({"hours": 25, "minutes": 0}));
+        assert_eq!(invalid_time["error"]["code"], "invalid_time");
+        let night = mcp.tool_args("game_time_set", json!({"hours": 23, "minutes": 30, "paused": true}));
+        assert_eq!(night["requested"]["hours"], 23);
+        assert_eq!(night["requested"]["minutes"], 30);
+        assert_eq!(night["requested"]["seconds"], 0);
+        assert_eq!(night["requested"]["paused"], true);
+        assert_eq!(night["before"]["hours"], 21);
+        assert_eq!(night["after"]["hours"], 23);
+        assert_eq!(night["after"]["minutes"], 30);
+        assert_eq!(night["after"]["seconds"], 0);
         let invalid = mcp.tool_args("player_teleport", json!({"position": [1e20, 0, 0], "heading_degrees": 90}));
         assert_eq!(invalid["error"]["code"], "invalid_target");
         let started = mcp.tool_args("player_teleport", json!({"position": [7, 8, 9], "heading_degrees": 360}));
@@ -200,9 +233,12 @@ fn modern_discovery_and_tool_calls_are_stateless() {
     assert_eq!(list["result"]["resultType"], "complete");
     assert_eq!(list["result"]["ttlMs"], 0);
     assert_eq!(list["result"]["cacheScope"], "private");
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
     assert_eq!(list["result"]["tools"][2]["annotations"]["readOnlyHint"], false);
     assert_eq!(list["result"]["tools"][4]["name"], "game_screenshot");
+    assert_eq!(list["result"]["tools"][5]["name"], "game_clock");
+    assert_eq!(list["result"]["tools"][6]["name"], "game_time_set");
+    assert_eq!(list["result"]["tools"][6]["annotations"]["readOnlyHint"], false);
     let _bridge = Bridge::start_with_screenshot(&instance, info("modern-build"), || {
         Ok(GameScreenshot { path: "frame-31.png".into(), frame: 31, width: 1280, height: 720 })
     }).unwrap();
