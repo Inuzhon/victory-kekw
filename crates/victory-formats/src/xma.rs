@@ -1662,6 +1662,30 @@ mod tests {
         }
     }
 
+    /// LARP Enhanced v5 (1250552) pins samples of a synthetic stereo frame.
+    /// A frame with the wrong scaling or channel transform still decodes to
+    /// the expected length, so check both its energy and the PCM values.
+    #[test]
+    fn a_stereo_frame_decodes_to_its_pinned_samples() {
+        let (mut decoder, frame, bits) = stereo_frame();
+        let mut pcm = Vec::new();
+        decoder.decode(&frame, bits, &mut pcm).unwrap();
+        pcm.clear();
+        decoder.decode(&frame, bits, &mut pcm).unwrap();
+        assert_eq!(pcm.len(), FRAME_SAMPLES * 2);
+
+        // The two channels have the same coefficients, so the stereo
+        // transform leaves the first silent and doubles the second.
+        let energy = |ch| pcm.iter().skip(ch).step_by(2).map(|&s| i64::from(s).pow(2)).sum::<i64>();
+        assert_eq!(energy(0), 0);
+        let (got, want) = (energy(1), 1_250_019_378i64);
+        assert!((got - want).abs() <= want / 1000, "energy {got}, pinned {want}");
+        for (i, want) in [(0, -5), (1, 9), (64, -10), (255, 1645), (256, 3816), (511, 12)] {
+            let got = pcm[2 * i + 1];
+            assert!((i32::from(got) - want).abs() <= 2, "sample {i}: {got}, pinned {want}");
+        }
+    }
+
     /// Baseline/comparison benchmark for XMA frame extraction, VLC lookups,
     /// and valid stereo frame decoding:
     /// `cargo test --release -p victory-formats xma_throughput -- --ignored --nocapture`.
@@ -1711,7 +1735,28 @@ mod tests {
             best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
         }
 
-        // Valid 512-sample stereo frame exercising tile header, scale factors, vec4+coef, and IMDCT.
+        let (mut decoder, frame, total_bits) = stereo_frame();
+        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
+        decoder.decode(&frame, total_bits, &mut pcm).unwrap();
+
+        let decode_rounds = 10_000;
+        let mut best_dec = f64::MAX;
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            for _ in 0..decode_rounds {
+                pcm.clear();
+                let _ = decoder.decode(std::hint::black_box(&frame), total_bits, &mut pcm);
+                std::hint::black_box(&pcm);
+            }
+            best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
+        }
+        println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
+    }
+
+    /// A 512-sample stereo frame with tile headers, scale factors, vector
+    /// coefficients and a stereo transform.
+    fn stereo_frame() -> (Decoder, Vec<u8>, usize) {
+        let c = codes();
         let mut frame = vec![0u8; 512];
         let mut bw = 0usize;
         let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
@@ -1738,7 +1783,7 @@ mod tests {
         put_at(&mut frame, &mut bw, 0, 3); // modifier_len=0
         put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
         put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
-        let mut decoder = Decoder::new(2, 48_000);
+        let decoder = Decoder::new(2, 48_000);
         let bands = decoder.num_sfb[0];
         // Scale factors: 2 channels x `bands` bands, code 1 is delta=0.
         put_at(&mut frame, &mut bw, 0, 2); // ch0 sf step=1
@@ -1763,21 +1808,7 @@ mod tests {
         }
         let total_bits = bw + 8;
         set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
-        let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
-        decoder.decode(&frame, total_bits, &mut pcm).unwrap();
-
-        let decode_rounds = 10_000;
-        let mut best_dec = f64::MAX;
-        for _ in 0..5 {
-            let started = std::time::Instant::now();
-            for _ in 0..decode_rounds {
-                pcm.clear();
-                let _ = decoder.decode(std::hint::black_box(&frame), total_bits, &mut pcm);
-                std::hint::black_box(&pcm);
-            }
-            best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
-        }
-        println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
+        (decoder, frame, total_bits)
     }
 
     /// Windowed MDCT blocks of a signal, put back together the way the

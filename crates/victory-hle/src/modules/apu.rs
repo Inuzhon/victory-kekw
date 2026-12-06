@@ -326,6 +326,7 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     }
+    report_decode(connection.process, &result);
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
     state.results.push_back(result);
@@ -338,6 +339,31 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { SetEvent(connection.event) };
     }
     S_OK
+}
+
+/// LARP Enhanced v5 (1250552): report the first output of each processing
+/// mode and a bounded sample of rejected commands.
+fn report_decode(process: u32, result: &ApuResult) {
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+    static PROCESSED: AtomicU8 = AtomicU8::new(0);
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+
+    let ApuResult { id, error, frames, input_length, .. } = *result;
+    let CommandId { kind, stream, .. } = id;
+    if error == S_OK {
+        // XApuConnect only accepts the three defined process IDs (1-3).
+        let bit = 1u8 << process;
+        if kind == PROCESS && frames != 0 && PROCESSED.load(Ordering::Relaxed) & bit == 0
+            && PROCESSED.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        {
+            tracing::info!(process, frames, input_length, "XApu: first output from this audio process");
+        }
+        return;
+    }
+    if REFUSED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16).then(|| n + 1)).is_ok() {
+        tracing::warn!(process, kind, stream, input_length,
+            error = format_args!("{error:#x}"), "XApu: audio command refused");
+    }
 }
 
 /// An active stream: its Opus decoder (decoding kinds) and its converter
