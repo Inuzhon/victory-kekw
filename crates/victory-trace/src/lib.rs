@@ -2,6 +2,7 @@
 //! to a bounded queue. The writer owns sampling, aggregation, JSON encoding and disk I/O.
 
 mod report;
+pub mod tracy;
 
 use crossbeam_queue::ArrayQueue;
 use serde::Serialize;

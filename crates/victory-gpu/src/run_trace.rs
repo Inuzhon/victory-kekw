@@ -43,6 +43,23 @@ pub fn finish() {
     }
 }
 
+/// Sample the existing per-process counters at the presenter's one-second cadence.
+#[inline]
+pub(crate) fn tracy_memory() {
+    #[cfg(feature = "tracy")]
+    if victory_trace::tracy::connected() {
+        const MIB: f64 = 1024.0 * 1024.0;
+        if let Some([local, shared]) = crate::host::made_host().and_then(|host| host.video_memory_groups()) {
+            victory_trace::tracy_plot!("VRAM used (MiB)", local[1] as f64 / MIB);
+            victory_trace::tracy_plot!("VRAM budget (MiB)", local[0] as f64 / MIB);
+            victory_trace::tracy_plot!("Shared GPU memory (MiB)", shared[1] as f64 / MIB);
+        }
+        let (working, private) = crate::procmem::process_memory();
+        victory_trace::tracy_plot!("Process working set (MiB)", working as f64 / MIB);
+        victory_trace::tracy_plot!("Process private commit (MiB)", private as f64 / MIB);
+    }
+}
+
 fn sample() -> Snapshot {
     // The writer never creates an adapter, enumerates allocations or waits on a GPU fence.
     let groups = crate::host::made_host().and_then(|host| host.video_memory_groups());

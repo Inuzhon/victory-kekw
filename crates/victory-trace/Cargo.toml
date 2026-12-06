@@ -13,7 +13,14 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = "1.0.154"
 tempfile.workspace = true
 tracing.workspace = true
+# The lockfile pins tracy-client-sys 0.31.x for the Tracy 0.15 wire protocol.
+tracy-client = { version = "=0.19.1", optional = true, default-features = false, features = [
+    "enable", "manual-lifetime", "ondemand", "only-ipv4", "only-localhost",
+] }
 victory-core.workspace = true
+
+[features]
+tracy = ["dep:tracy-client"]
 
 [lints]
 workspace = true

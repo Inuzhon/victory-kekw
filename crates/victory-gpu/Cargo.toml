@@ -29,6 +29,7 @@ blake3.workspace = true
 diagnostics = []
 # The A/B switches (`VICTORY_AB`, crate::ab) without the rest of diagnostics.
 ab = []
+tracy = ["victory-trace/tracy"]
 
 [lints]
 workspace = true

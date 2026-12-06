@@ -394,6 +394,7 @@ impl Pending {
 
     fn make(&self) {
         self.make_with(|driver_oom| {
+            let _zone = victory_trace::tracy_zone!("Build D3D12 pipeline");
             let began = Instant::now();
             let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), Some(driver_oom));
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);

@@ -42,6 +42,8 @@ diagnostics = [
 ]
 # The A/B switches (`VICTORY_AB`) in a build without the rest of diagnostics.
 ab = ["victory-hle/ab"]
+# On-demand local frame profiling, independent of the diagnostic switches.
+tracy = ["victory-gpu/tracy"]
 
 [lints]
 workspace = true

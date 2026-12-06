@@ -95,6 +95,10 @@ struct Meter {
     /// not written since (its list never ran) still holds that, and is
     /// not counted again.
     seen: Vec<(u64, u64)>,
+    #[cfg(feature = "tracy")]
+    tracy: Option<victory_trace::tracy::GpuTrack>,
+    #[cfg(feature = "tracy")]
+    tracy_connected: bool,
 }
 
 // SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
@@ -161,7 +165,31 @@ fn make() -> Option<Meter> {
             by_pipeline: Default::default(),
             frames: 0,
             seen: vec![(0, 0); PAIRS as usize],
+            #[cfg(feature = "tracy")]
+            tracy: None,
+            #[cfg(feature = "tracy")]
+            tracy_connected: false,
         })
+    }
+}
+
+#[cfg(feature = "tracy")]
+impl Meter {
+    fn arm_tracy(&mut self) -> bool {
+        if !victory_trace::tracy::connected() {
+            self.tracy_connected = false;
+            return false;
+        }
+        if !self.tracy_connected {
+            let Some(tick) = crate::host::made_host().and_then(|host| host.calibrated_gpu_tick()) else { return false };
+            if let Some(track) = &mut self.tracy {
+                track.synchronize(tick);
+            } else {
+                self.tracy = victory_trace::tracy::GpuTrack::new("VIctory D3D12 direct queue", tick, self.frequency);
+            }
+            self.tracy_connected = self.tracy.is_some();
+        }
+        self.tracy_connected
     }
 }
 
@@ -304,6 +332,10 @@ pub(crate) fn collect() {
     let Some(Some(m)) = meter.as_mut() else {
         return;
     };
+    #[cfg(feature = "tracy")]
+    let send_to_tracy = m.arm_tracy();
+    #[cfg(feature = "tracy")]
+    let mut gpu_zones = Vec::new();
     let now = std::time::Instant::now();
     while let Some(&(pair, kind, at)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
@@ -320,6 +352,10 @@ pub(crate) fn collect() {
             continue;
         }
         let us = micros(begin, end, m.frequency);
+        #[cfg(feature = "tracy")]
+        if send_to_tracy && us > 0 && !matches!(kind, Kind::Pipeline) {
+            gpu_zones.push((begin, end, kind));
+        }
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
@@ -345,6 +381,23 @@ pub(crate) fn collect() {
                     e.1 += us;
                 }
             }
+        }
+    }
+    #[cfg(feature = "tracy")]
+    if let Some(track) = m.tracy.as_mut().filter(|_| send_to_tracy) {
+        use victory_trace::tracy::client_api::span_location;
+
+        // CPU recording order isn't necessarily GPU execution order. Only
+        // forward the top-level lists, with their original queue timestamps.
+        gpu_zones.sort_unstable_by_key(|&(begin, end, _)| (begin, end));
+        for (begin, end, kind) in gpu_zones {
+            let location = match kind {
+                Kind::Sync => span_location!("Upload and sync GPU copies"),
+                Kind::Check => span_location!("Compare and fetch GPU copies"),
+                Kind::Lists => span_location!("Title and present lists"),
+                Kind::Pipeline => continue,
+            };
+            track.record(location, begin, end);
         }
     }
     m.frames += 1;

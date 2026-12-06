@@ -5690,6 +5690,7 @@ fn wait_sent() {
     if sends.1 == sends.2 {
         return;
     }
+    let _zone = victory_trace::tracy_zone!("Wait for published submissions");
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span("waiting for published submissions to be sent");
     while sends.1 != sends.2 {
@@ -6690,6 +6691,7 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 ///
 /// `event` is the calling thread's own, never closed while it waits.
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    let _zone = victory_trace::tracy_zone!("Wait for D3D12 fence");
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!(
@@ -9732,6 +9734,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        let _zone = victory_trace::tracy_zone!("Prepare D3D12 submission");
         late_threads();
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -9852,6 +9855,7 @@ impl Host {
     /// [`sender`]: the rest of [`Host::submit`] for a published submission
     /// ([`split_send`]), without the submission lock.
     fn send_published(&self, mut h: Handoff) {
+        let _zone = victory_trace::tracy_zone!("Send D3D12 submission");
         let began = std::time::Instant::now();
         let split = Split::begin_sending();
         let mut stage = crate::timeline::span("sending: copies in the card's memory");
@@ -10398,7 +10402,8 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
-        if crate::watch::once() {
+        let ask_once = crate::watch::once();
+        if ask_once {
             if asked_first.is_none() || own.is_some() {
                 batch.copy_spans(runs);
                 let Batch { spans, ranges, .. } = &mut batch;
@@ -10426,29 +10431,36 @@ impl Host {
                 None => crate::watch::ask_once(&batch.ranges),
             }
             split.part(0);
-            next("submit: title bytes under flights' writes");
-            // Behind flights: the title wrote memory that a flight's shaders
-            // may write too, and this submission refreshes it. The flights
-            // are settled, and the asking made again: the copy-back wrote
-            // title memory, which other copies of it must see.
-            if upcheck::on() {
-                upcheck::order(runs);
-                if behind {
-                    upcheck::reads(runs);
+        }
+        {
+            let _zone = victory_trace::tracy_zone!("Synchronize title writes");
+            if ask_once {
+                next("submit: title bytes under flights' writes");
+                // Behind flights: the title wrote memory that a flight's shaders
+                // may write too, and this submission refreshes it. The flights
+                // are settled, and the asking made again: the copy-back wrote
+                // title memory, which other copies of it must see.
+                if upcheck::on() {
+                    upcheck::order(runs);
+                    if behind {
+                        upcheck::reads(runs);
+                    }
                 }
-            }
-            let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
-            if !stale.is_empty() {
+                let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
+                if !stale.is_empty() {
+                    let settling = std::time::Instant::now();
+                    self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
+                    settled += settling.elapsed();
+                }
+            } else if behind && !stale_under_flights(runs).is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
+                self.settle(&mut submitted, WHY_STALE);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
-            settled += settling.elapsed();
         }
         split.part(1);
+        #[cfg(feature = "tracy")]
+        let list_zone = victory_trace::tracy_zone!("Process D3D12 command lists");
         // What flights in the air may write.
         let air = line().written.clone();
         next("submit: refreshes ahead of writes");
@@ -10493,6 +10505,8 @@ impl Host {
         batch.flush();
         crate::watch::ask_once_end();
         split.part(2);
+        #[cfg(feature = "tracy")]
+        drop(list_zone);
         next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -10998,6 +11012,14 @@ impl Host {
     pub(crate) fn timestamp_frequency(&self) -> u64 {
         // SAFETY: a plain query.
         unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
+    #[cfg(feature = "tracy")]
+    pub(crate) fn calibrated_gpu_tick(&self) -> Option<u64> {
+        let (mut gpu, mut cpu) = (0, 0);
+        // SAFETY: both timestamp out parameters are live for the query.
+        unsafe { self.queue.GetClockCalibration(&mut gpu, &mut cpu) }.ok()?;
+        Some(gpu)
     }
 
     /// Moves the debug layer's messages into our log; returns the first
@@ -16321,6 +16343,16 @@ impl Meter {
         }
         let elapsed_frame = now - self.last;
         let interval = self.seen_present.then_some(elapsed_frame);
+        if retry.unwrap_or(first) >= 0 {
+            victory_trace::tracy::start_after_present();
+            #[cfg(feature = "tracy")]
+            victory_trace::tracy::streaming::sample(crate::draw::drawn(), crate::texture::ahead::in_flight());
+            victory_trace::tracy::frame_mark();
+            if let Some(dt) = interval {
+                victory_trace::tracy_plot!("Frame interval (ms)", dt.as_secs_f64() * 1000.0);
+            }
+            victory_trace::tracy_plot!("Pending pipelines", crate::pipeline::making());
+        }
         if let Some(trace) = crate::run_trace::recorder() {
             let (cache_hits, cache_misses) = crate::shader_cache::counts();
             let work = victory_trace::Work {
@@ -16345,6 +16377,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        crate::run_trace::tracy_memory();
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
@@ -17013,6 +17046,7 @@ impl Host {
         frame: u64,
         video: bool,
     ) -> Option<bool> {
+        let _zone = victory_trace::tracy_zone!("Present frame");
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let base_view = crate::compose::view(&desc);

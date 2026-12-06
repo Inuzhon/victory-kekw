@@ -256,6 +256,7 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
+    let _zone = victory_trace::tracy_zone!("Translate GPU shader");
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();

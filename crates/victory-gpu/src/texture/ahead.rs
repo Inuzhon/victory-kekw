@@ -301,6 +301,7 @@ pub(crate) fn drain() -> usize {
     if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
+    let _zone = victory_trace::tracy_zone!("Textures drain ahead uploads");
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = way.len();
     let started = std::time::Instant::now();
@@ -319,12 +320,18 @@ pub(crate) fn listed(copy: &HostTexture) {
     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
         return;
     }
+    let _zone = victory_trace::tracy_zone!("Textures list waits for ahead upload");
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+}
+
+#[cfg(feature = "tracy")]
+pub(crate) fn in_flight() -> usize {
+    IN_FLIGHT.load(Relaxed)
 }
 
 /// The copy queue and its threads, made on first use.
@@ -412,8 +419,11 @@ impl Worker {
     }
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
+        {
+            let _zone = victory_trace::tracy_zone!("Textures prepare ahead upload batch");
+            for job in jobs {
+                job.staging.refresh();
+            }
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
@@ -450,6 +460,7 @@ impl Worker {
             drop(last);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
+            let _zone = victory_trace::tracy_zone!("Textures wait for COPY queue fence");
             self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
         }
         Ok(())
