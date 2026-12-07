@@ -1,8 +1,10 @@
 use super::*;
+use crate::object::This;
+use super::super::*;
 use std::cell::Cell;
 
 /// The pipeline the tests take for one of the bake's.
-pub(super) const BAKE: This = 0x1000 as This;
+pub(crate) const BAKE: This = 0x1000 as This;
 
 /// What the tests' translation saw: the value of each `TOPOLOGY` call,
 /// and whether the title's thread translated it.
@@ -11,7 +13,7 @@ thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
 
 /// [`super::translate`] in the tests: no list is made, the calls are
 /// written into [`LOG`].
-pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
+pub(crate) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
