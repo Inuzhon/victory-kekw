@@ -150,7 +150,7 @@ pub(crate) static BY_MODE: [std::sync::atomic::AtomicU64; 28] = [const { std::sy
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
-struct Last {
+pub(crate) struct Last {
     hash: Option<Digest>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
