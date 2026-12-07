@@ -2,6 +2,7 @@
 
 mod policy;
 mod mods;
+mod layout;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +34,15 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Report source files over the soft line target, or fail over the hard cap.
+    Layout {
+        /// Fail when a production file is over the hard cap.
+        #[arg(long)]
+        check: bool,
+        /// Report files at or over this many lines.
+        #[arg(long, default_value_t = layout::SOFT)]
+        min: usize,
+    },
 }
 
 fn main() -> Result<()> {
@@ -40,6 +50,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Mods { hello } => mods::build(&root, hello),
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Layout { check, min } => layout::run(&root, check, min),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
