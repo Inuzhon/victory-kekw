@@ -230,7 +230,7 @@ fn drop_buf_barriers(barriers: &mut [D3D12_BUFFER_BARRIER]) {
 }
 
 /// What the CPU does at submission for a copy at its place in a list.
-pub(super) struct Placed {
+pub(crate) struct Placed {
     pub(super) dst: usize,
     pub(super) src: usize,
     pub(super) len: usize,

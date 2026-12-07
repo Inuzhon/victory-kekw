@@ -44,7 +44,7 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 
 /// The pieces whose last fetch was not what a flight ended with.
 #[derive(Default)]
-pub(super) struct Suspects(HashSet<Piece>);
+pub(crate) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
     pub(super) fn is_empty(&self) -> bool {

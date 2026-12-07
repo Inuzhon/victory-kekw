@@ -320,7 +320,7 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
 /// How a fill's bytes get where its list reads them, if the card brings
 /// them.
 #[derive(Clone)]
-pub(super) enum FillTo {
+pub(crate) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
