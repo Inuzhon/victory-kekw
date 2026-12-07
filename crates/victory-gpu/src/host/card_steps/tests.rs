@@ -1,3 +1,4 @@
+use super::super::*;
 use super::*;
 
 #[test]
@@ -137,7 +138,7 @@ fn planned(does: &[Does]) -> Vec<(usize, u32)> {
 fn learned_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    late::reset();
+    super::late::reset();
     guard
 }
 
@@ -149,7 +150,7 @@ fn places_written_after_sending_are_learned() {
     // Two pages of memory of our own, page-aligned, as title memory.
     let memory = vec![0u8; 4 * 4096];
     let page = (memory.as_ptr() as usize).next_multiple_of(4096);
-    late::forget_pages(page, page + 2 * 4096);
+    super::late::forget_pages(page, page + 2 * 4096);
     let (kept, changed) = (page, page + 4096 + 64);
     // What the card read: the bytes as they were, at 0 and 256 of the
     // buffer between.
@@ -157,12 +158,12 @@ fn places_written_after_sending_are_learned() {
     let card = vec![0u8; 512];
     // SAFETY: inside `memory`.
     unsafe { *(changed as *mut u8).add(88) = 1 };
-    assert!(!late::written(kept, kept + 32) && !late::written(changed, changed + 240));
-    late::compare(&sent, &card);
-    assert!(!late::written(kept, kept + 32));
-    assert!(late::written(changed, changed + 240));
+    assert!(!super::late::written(kept, kept + 32) && !super::late::written(changed, changed + 240));
+    super::late::compare(&sent, &card);
+    assert!(!super::late::written(kept, kept + 32));
+    assert!(super::late::written(changed, changed + 240));
     // The whole page: another constant buffer in it waits too.
-    assert!(late::written(page + 4096, page + 4096 + 16));
+    assert!(super::late::written(page + 4096, page + 4096 + 16));
     drop(memory);
 }
 
@@ -173,7 +174,7 @@ fn fills_done_on_the_cpu_are_learned_too() {
     let _guard = learned_test_lock();
     let memory = vec![0u8; 4 * 4096];
     let page = (memory.as_ptr() as usize).next_multiple_of(4096);
-    late::forget_pages(page, page + 2 * 4096);
+    super::late::forget_pages(page, page + 2 * 4096);
     let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
     // The upload memory each was filled into: the bytes as they were.
     let upload = vec![0u8; 1024];
@@ -181,9 +182,9 @@ fn fills_done_on_the_cpu_are_learned_too() {
     let cpu = [(up, kept, 32), (up + 512, changed, 0x220)];
     // SAFETY: inside `memory`.
     unsafe { *(changed as *mut u8).add(0x100) = 7 };
-    late::landed_cpu(&cpu);
-    assert!(!late::written(kept, kept + 32));
-    assert!(late::written(changed, changed + 0x220));
+    super::late::landed_cpu(&cpu);
+    assert!(!super::late::written(kept, kept + 32));
+    assert!(super::late::written(changed, changed + 0x220));
     drop((memory, upload));
 }
 
