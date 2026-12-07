@@ -75,20 +75,17 @@ pub(crate) fn place<'a>(
 /// memory themselves (the title places its back buffers in a
 /// block of its own and checks they fill it). The runtime names it before
 /// the device exists.
-#[cfg(test)]
 pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
     let _ = ALLOCATOR.set((alloc, free));
 }
 
 /// The runtime's page mapper, for the queues' page-mapping copies (memory
 /// is the runtime's, as on the console).
-#[cfg(test)]
 pub fn use_page_mapper(mapper: PageMapper) {
     let _ = PAGE_MAPPER.set(mapper);
 }
 
 /// The runtime's mapper of many pages at once.
-#[cfg(test)]
 pub fn use_many_page_mapper(mapper: ManyPageMapper) {
     let _ = MANY_PAGE_MAPPER.set(mapper);
 }

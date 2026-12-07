@@ -22,7 +22,7 @@ mod types;
 mod state;
 
 pub(crate) use layout::*;
-pub(crate) use heap::*;
+pub use heap::*;
 pub(crate) use textures::*;
 pub(crate) use room::*;
 pub(crate) use evict::*;
