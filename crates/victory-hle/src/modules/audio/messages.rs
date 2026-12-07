@@ -1,3 +1,4 @@
+#[cfg(feature = "diagnostics")]
 use victory_formats::xma;
 use super::*;
 
