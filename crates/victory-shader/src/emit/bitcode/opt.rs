@@ -120,7 +120,7 @@ pub(crate) struct Usage {
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
+pub(crate) enum Key {
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -133,7 +133,7 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
+pub(crate) struct Tree {
     order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
@@ -144,7 +144,7 @@ struct Tree {
 
 /// Memory domain for a pointer traced through GEP chains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PtrRoot {
+pub(crate) enum PtrRoot {
     /// Immutable constant global (`init.is_some()`).
     ConstGlobal(u32),
     /// Non-escaping thread-private global (`space == 0`, `init.is_none()`).
@@ -157,7 +157,7 @@ enum PtrRoot {
 
 /// Constant canonical scalar-leaf vs dynamic GEP path from a [`PtrRoot`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum PtrPath {
+pub(crate) enum PtrPath {
     /// Canonical in-bounds root-to-scalar-leaf path with its exact leaf type.
     Const(Ty, Vec<u64>),
     Dynamic,
@@ -182,7 +182,7 @@ pub(crate) enum WriteKind {
 
 /// Tracked values of non-escaping thread-private globals (`space == 0`).
 #[derive(Default, Clone)]
-struct PrivateVals {
+pub(crate) struct PrivateVals {
     const_vals: HashMap<(u32, Vec<u64>), V>,
     dyn_vals: HashMap<(u32, V, Ty), V>,
 }
@@ -194,14 +194,14 @@ struct PrivateVals {
 /// group+TGSM barrier or `Term::Ret` (when `mid_mode` has no UAV fence bits),
 /// with no intervening stores, atomics, resource/wave calls, or branches.
 #[derive(Default)]
-struct BarrierState {
+pub(crate) struct BarrierState {
     /// Mode of the last barrier when no memory or lane op has run since it.
     adj: Option<u64>,
     rar: RarState,
 }
 
 #[derive(Default, Clone, Copy)]
-enum RarState {
+pub(crate) enum RarState {
     #[default]
     None,
     /// Saw `B_anchor(anchor_mode)` with `(anchor_mode & 9) == 9`.
@@ -262,7 +262,7 @@ impl BarrierState {
 }
 
 /// A natural loop detected via the dominator tree.
-struct NaturalLoop {
+pub(crate) struct NaturalLoop {
     header: usize,
     in_loop: Vec<bool>,
     size: usize,
@@ -271,21 +271,21 @@ struct NaturalLoop {
 /// What holds in the block being walked: values that are a known bit there,
 /// and comparisons (by their operands) with a known outcome.
 #[derive(Default)]
-struct Facts {
+pub(crate) struct Facts {
     bits: HashMap<V, bool>,
     compares: HashMap<(u8, V, V), bool>,
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
 #[derive(Default)]
-struct Learned {
+pub(crate) struct Learned {
     bits: Vec<V>,
     compares: Vec<(u8, V, V)>,
 }
 
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     /// Nothing, and the result depends on the arguments alone for the whole
     /// run of the shader (arithmetic, handles, inputs, constant buffers,
     /// resource sizes).
