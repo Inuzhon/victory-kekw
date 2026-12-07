@@ -14,11 +14,11 @@ const ROW_TOP: i32 = 112;
 const ROW_HEIGHT: i32 = 28;
 const LESS: i32 = 506;
 const MORE: i32 = 697;
-pub(super) const ROWS: usize = 11;
+pub(crate) const ROWS: usize = 11;
 const CLOSE: Area = Area(836, 16, 36, 36);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Category {
+pub(crate) enum Category {
     Display,
     Picture,
     Frames,
@@ -76,13 +76,13 @@ fn row_area(slot: usize) -> Area {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Geometry {
+pub(crate) struct Geometry {
     pub origin: (u32, u32),
     pub size: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Hit {
+pub(crate) enum Hit {
     Category(Category),
     Close,
     Row(usize, isize),
@@ -143,12 +143,12 @@ impl Geometry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Control {
+pub(crate) enum Control {
     Choice,
     Action,
 }
 
-pub(super) struct Row {
+pub(crate) struct Row {
     pub label: String,
     pub value: String,
     pub state: &'static str,
@@ -162,7 +162,7 @@ impl Row {
     }
 }
 
-pub(super) struct Page<'a> {
+pub(crate) struct Page<'a> {
     pub category: Category,
     pub title: &'a str,
     pub rows: Vec<Row>,
@@ -195,7 +195,7 @@ enum Type {
 }
 
 /// A top-down 32-bit DIB. All GDI handles stay on the drawing thread.
-pub(super) struct Canvas {
+pub(crate) struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
