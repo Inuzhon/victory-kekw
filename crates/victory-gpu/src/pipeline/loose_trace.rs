@@ -262,7 +262,7 @@ pub(super) fn stream_root(stream: *const u8, offset: usize) -> usize {
     }
 }
 
-pub(super) struct Created {
+pub(crate) struct Created {
     event: Event,
     root: usize,
     stage_count: usize,
