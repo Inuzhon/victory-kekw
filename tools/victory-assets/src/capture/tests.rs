@@ -198,10 +198,16 @@ impl Enc {
             }
             Cmd::DepthBounds { min, max } => self.u8(33).f32(*min).f32(*max),
             Cmd::GlobalSync => self.u8(34),
-            Cmd::ClearUavFloat { heap, index, view, color } => {
+            Cmd::ClearUavFloat { heap, index, view, color, rects } => {
                 self.u8(35).u32(*heap).u32(*index).slot(view);
                 for x in color {
                     self.f32(*x);
+                }
+                self.count(rects.len());
+                for r in rects {
+                    for x in r {
+                        self.i32(*x);
+                    }
                 }
                 self
             }
@@ -401,7 +407,9 @@ fn every_command() -> Vec<Cmd> {
         Cmd::WriteImmediate { all: vec![(at, 1, 2), (Va::Null, 3, 4)] },
         Cmd::DepthBounds { min: 0.0, max: 1.0 },
         Cmd::GlobalSync,
-        Cmd::ClearUavFloat { heap: 1, index: 2, view, color: [1.0, 2.0, 3.0, 4.0] },
+        Cmd::ClearUavFloat { heap: 1, index: 2, view, color: [1.0, 2.0, 3.0, 4.0], rects },
+        Cmd::ClearUavFloat { heap: 1, index: 3, view, color: [0.0; 4], rects: Vec::new() },
+        Cmd::GlobalSync,
     ]
 }
 

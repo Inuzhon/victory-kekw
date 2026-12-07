@@ -251,8 +251,7 @@ pub(crate) struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     pub(super) counters: HashMap<usize, (V, Vec<(V, usize)>)>,
-    pub(super) particle_knee: Option<f32>,
-    pub(super) glass_miss_surface: Option<usize>,
+    pub(super) title_adjustment: TitleAdjustment,
     pub(super) small_particle_weight: Option<V>,
     /// The source-light export and its scale, for the paired transmission export in the same block.
     pub(super) particle_source_scale: Option<(usize, V)>,

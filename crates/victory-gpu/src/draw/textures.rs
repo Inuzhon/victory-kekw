@@ -151,7 +151,7 @@ pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags
         once!("a dispatch with a graphics pipeline");
         return;
     }
-    if self.sky_miss_left_out(p) {
+    if self.sky_miss_left_out(list, p) {
         return;
     }
     if !self.bind(list, p, true) {
@@ -233,9 +233,9 @@ pub(super) fn miss_layer(&self, p: &HostPipeline) -> u32 {
 /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
 /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
 /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-/// those rays keep what the screen-space passes found. Water's are kept: without them its
-/// reflections hold earlier frames' bytes.
-pub(super) fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+/// unfilled texels keep old radiance. Initialise the opaque ray image here, before
+/// the screen-space resolve writes this frame's hits. Water retains its own miss pass.
+pub(super) fn sky_miss_left_out(&mut self, list: &HostList, p: &HostPipeline) -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let Some(stage) = p.stages.first().filter(|s| s.shader.ambient == Some(crate::ambient::Role::Miss)) else {
         return false;
@@ -250,7 +250,34 @@ pub(super) fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         once!("initialising unresolved glass reflection samples to zero (VICTORY_GLASS_MISS_CLEAR=1)");
         return false;
     }
+    if layer == crate::ambient::MISS_OPAQUE && stage.shader.hash == "06bb6e728c7c99bf"
+        && crate::toggled!("VICTORY_OPAQUE_REFLECTION_RESET")
+        && !crate::hwrt::requested() && !crate::pipeline::rays_found()
+    {
+        self.reset_opaque_reflection_image(list);
+    }
     matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+}
+
+fn reset_opaque_reflection_image(&mut self, list: &HostList) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    let (slot, offset) = crate::ambient::MISS_LIGHT;
+    let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else { return };
+    let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+    let View::Unordered(resource, _, desc) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else { return };
+    let resource = resource as This;
+    let Some(texture) = crate::resource::host_resource(resource) else { return };
+    // SAFETY: the title's view resolves to a live host texture.
+    let image = unsafe { texture.GetDesc() };
+    if image.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && image.Format == DXGI_FORMAT_R11G11B10_FLOAT
+        && image.DepthOrArraySize == 1 && image.MipLevels == 1 && image.SampleDesc.Count == 1
+        && desc.is_none_or(|d| d[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 && d[2] == 0 && d[3] == 0)
+        && crate::list::zero_texture_uav(list, resource, desc)
+    {
+        self.replay(list);
+        once!(width = image.Width, height = image.Height, "initialising the opaque reflection image before screen-space hits");
+    }
 }
 
 /// The stand-in for the indirect light after a dispatch of `p`

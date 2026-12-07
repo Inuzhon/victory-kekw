@@ -214,11 +214,18 @@ pub(crate) fn clear_uav(
         };
         external(
             this,
-            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects)),
+            Box::new(move |list| clear_uav_on_host(list, resource as This, desc, values, &rects, false)),
         );
     }
     #[cfg(not(windows))]
     let _ = (this, cpu, resource, values, count, rects);
+}
+
+/// A clear inserted between the title's own UAV writes and reads.
+#[cfg(windows)]
+pub(crate) fn zero_texture_uav(list: &crate::host::HostList, resource: This, desc: Option<[u32; 10]>) -> bool {
+    list.flush_indirect();
+    clear_uav_on_host(list, resource, desc, ClearValues::Float([0.0; 4]), &[], true)
 }
 
 #[cfg(windows)]
@@ -228,6 +235,7 @@ pub(crate) fn clear_uav_on_host(
     desc: Option<[u32; 10]>,
     values: ClearValues,
     rects: &[windows::Win32::Foundation::RECT],
+    order: bool,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
@@ -315,6 +323,9 @@ pub(crate) fn clear_uav_on_host(
         let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: v.shader.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(offset),
         };
+        if order {
+            list.list.ResourceBarrier(&[crate::host::uav_barrier(&texture)]);
+        }
         list.list.SetDescriptorHeaps(&[Some(v.shader.clone())]);
         match values {
             ClearValues::Uint(values) => list
@@ -323,6 +334,9 @@ pub(crate) fn clear_uav_on_host(
             ClearValues::Float(values) => list
                 .list
                 .ClearUnorderedAccessViewFloat(gpu, cpu, &texture, &values, rects),
+        }
+        if order {
+            list.list.ResourceBarrier(&[crate::host::uav_barrier(&texture)]);
         }
     }
     crate::external::output_written(resource);

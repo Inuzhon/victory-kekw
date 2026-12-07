@@ -126,7 +126,7 @@ pub enum Cmd {
     WriteImmediate { all: Vec<(Va, u32, i32)> },
     DepthBounds { min: f32, max: f32 },
     GlobalSync,
-    ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4] },
+    ClearUavFloat { heap: u32, index: u32, view: Slot, color: [f32; 4], rects: Vec<[i32; 4]> },
 }
 
 impl Cmd {
@@ -502,7 +502,7 @@ fn cmd(d: &mut Dec) -> Result<Cmd> {
         32 => Cmd::WriteImmediate { all: d.vec(|d| Ok((va(d)?, d.u32()?, d.i32()?)))? },
         33 => Cmd::DepthBounds { min: d.f32()?, max: d.f32()? },
         34 => Cmd::GlobalSync,
-        35 => Cmd::ClearUavFloat { heap: d.u32()?, index: d.u32()?, view: slot(d)?, color: d.array(|d| d.f32())? },
+        35 => Cmd::ClearUavFloat { heap: d.u32()?, index: d.u32()?, view: slot(d)?, color: d.array(|d| d.f32())?, rects: d.vec(|d| d.array(|d| d.i32()))? },
         _ => bail!("a command of a kind that does not exist"),
     })
 }

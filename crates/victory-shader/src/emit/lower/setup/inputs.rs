@@ -52,7 +52,7 @@ pub(crate) fn inputs(&mut self) -> Result<(), Stop> {
         };
         self.vals.insert(v, val);
     }
-    if self.particle_knee.is_some() {
+    if matches!(self.title_adjustment, TitleAdjustment::ParticleKnee(_)) {
         self.small_particle_weight = Some(self.particle_footprint().map_err(|why| unsupported(0, why))?);
     }
     Ok(())

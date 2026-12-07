@@ -40,42 +40,64 @@ pub(crate) fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
 pub(crate) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_colour(parts, counted, None, None)
+    lower_adjusted(parts, counted, TitleAdjustment::None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TitleAdjustment {
+    None,
+    ParticleKnee(f32),
+    GlassMissSurface(usize),
+    FogScatter(f32),
+    WaterNormal,
 }
 
 pub(crate) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
     if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
-        return lower_colour(parts, counted_in_threads(parts), Some(knee), None);
+        return lower_adjusted(parts, counted_in_threads(parts), TitleAdjustment::ParticleKnee(knee));
     }
     // CS_RayMiss_de6b91a6 writes one radiance texel for each unresolved ray.
     const RAY_MISS: [u8; 16] = [0xd9, 0x23, 0xed, 0x25, 0xc5, 0xd8, 0xa3, 0x9b, 0x15, 0xeb, 0xb3, 0x28, 0x1b, 0xed, 0x60, 0x53];
     if digest == RAY_MISS && super::clear_glass_reflection_misses()
         && let Some(surface) = parts.native.layout.iter().position(|p| p.root == RootType::Constants && p.slot == 2)
     {
-        return lower_colour(parts, counted_in_threads(parts), None, Some(surface));
+        return lower_adjusted(parts, counted_in_threads(parts), TitleAdjustment::GlassMissSurface(surface));
+    }
+    // CS_ApplyCombinedDeferred_1e5750b4. The volume cap after local lights
+    // does not change this pass's visible veil in the recorded bar frame.
+    const FOG_COMPOSITE: [u8; 16] = [0xc5, 0x57, 0xe1, 0x0e, 0x99, 0xf8, 0x64, 0xc8, 0x03, 0x12, 0x5b, 0xe6, 0x70, 0xbe, 0x43, 0x90];
+    if digest == FOG_COMPOSITE && let Some(scale) = super::fog_scatter_scale() {
+        return lower_adjusted(parts, counted_in_threads(parts), TitleAdjustment::FogScatter(scale));
+    }
+    // PS_ResolveDeferred_2_1cb4ed87 uses quad differences to construct the
+    // normal for the water's material lookup. Its zero-length case needs a
+    // zero offset so that texture coordinates stay finite at tile boundaries.
+    const WATER_RESOLVE: [u8; 16] = [0x73, 0x9e, 0x9b, 0xd6, 0x2c, 0x1d, 0xea, 0x6b, 0x55, 0xe9, 0x84, 0xc8, 0x7f, 0x02, 0x84, 0xdc];
+    if digest == WATER_RESOLVE && std::env::var_os("VICTORY_WATER_NORMAL_GUARD").is_none_or(|v| v != "0") {
+        return lower_adjusted(parts, counted_in_threads(parts), TitleAdjustment::WaterNormal);
     }
     lower(parts)
 }
 
-pub(crate) fn lower_colour(parts: &Parts, counted: bool, knee: Option<f32>, glass_miss_surface: Option<usize>) -> Result<Lowered, ShaderError> {
+pub(crate) fn lower_adjusted(parts: &Parts, counted: bool, adjustment: TitleAdjustment) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, glass_miss_surface, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, counted, adjustment, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered as it was: the
     // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, knee, glass_miss_surface, plan) {
+    match lower_with(parts, counted, adjustment, plan) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, knee, glass_miss_surface, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, counted, adjustment, rayquery::Plan::default())?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -86,7 +108,7 @@ pub(crate) fn lower_colour(parts: &Parts, counted: bool, knee: Option<f32>, glas
     }
 }
 
-pub(super) fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, glass_miss_surface: Option<usize>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+pub(super) fn lower_with(parts: &Parts, counted: bool, adjustment: TitleAdjustment, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
     let primitive_masks = (parts.native.stage == HwStage::Gs)
         .then(|| geometry::primitive_masks(parts.p))
         .transpose()
@@ -97,8 +119,7 @@ pub(super) fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, glass_
     loop {
         let rq = plan.take().unwrap_or_default();
         let mut lower = Lower::new_with(parts, &bad, rq, primitive_masks);
-        lower.particle_knee = knee;
-        lower.glass_miss_surface = glass_miss_surface;
+        lower.title_adjustment = adjustment;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {

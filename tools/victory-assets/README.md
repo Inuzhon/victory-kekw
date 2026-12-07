@@ -46,6 +46,7 @@ files without the engine.
 
     victory-assets capture info <capture>
     victory-assets capture frames <capture> [--json]
+    victory-assets capture contents <capture> --resource <id> [--resource <id>] --out <folder>
     victory-assets capture draws <capture> [--shader <text>] [--kind mesh|draw|drawindexed|indirect|dispatch] [--list a..b] [--json]
     victory-assets capture probe <capture> --draw <list>:<command>
     victory-assets capture mesh <capture> --draw <list>:<command> --out <folder>
@@ -60,6 +61,12 @@ shaders read. `mesh` writes the geometry of a draw that has an input layout as
 `<family>__b<buffer>__l<list>c<command>.glb`, and what it was read from as
 `.json`.
 
+`contents` exports the resources' saved bytes from the start of the frame, including texture row padding.
+The output gives the format, base dimensions, each piece's first subresource and count,
+and its offset in `contents.bin` (or `zero` for an all-zero piece).
+For buffers, `first` is a byte offset. Use `victory replay --images` for the results of commands
+executed during the frame.
+
 The capture's layout is the engine's `replay::wire` version 1; a capture of
 another version is refused, not misread.
 
@@ -69,4 +76,4 @@ another version is refused, not misread.
   of the title's geometry): `probe` shows what they read; the decoder is not
   written.
 - The title's archives (RPF9): no reader.
-- Textures.
+- Conversion of saved textures to images.

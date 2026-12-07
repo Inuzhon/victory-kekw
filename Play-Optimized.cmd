@@ -14,6 +14,7 @@ rem F1 and victory play share this file. The preset applies when a key is unset.
   --set-default "VICTORY_GAME_DIR=%~dp0..\Game" ^
   --set-default "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64" ^
   --set-default VICTORY_PARTICLE_KNEE=0.012 ^
+  --set-default VICTORY_FOG_SCATTER=0.0625 ^
   --set-default VICTORY_MFG_UNLOCKER=0 --set-default VICTORY_ADVISOR_FIRST=0 ^
   --set-default VICTORY_PRELOAD=0 --set-default VICTORY_WC_NO_BACK=0 ^
   --set-default VICTORY_HEAP_FEED=1 --set-default VICTORY_MNK=1 ^

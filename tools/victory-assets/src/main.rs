@@ -137,6 +137,17 @@ enum CaptureCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Copy the selected resources' saved bytes at the start of the frame, without a GPU.
+    Contents {
+        /// The capture, or the folder of captures.
+        folder: PathBuf,
+        /// Resource id from the capture (repeatable).
+        #[arg(long, required = true)]
+        resource: Vec<u32>,
+        /// A folder outside the repository. Existing files are kept.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Every draw of the frame with the shaders and buffers it has bound.
     Draws {
         /// The capture, or the folder of captures.
@@ -309,6 +320,26 @@ fn run(cli: Cli) -> Result<()> {
                         println!("{{{}}}", fields.join(","));
                     } else {
                         println!("{frame}\t{submits}\t{lists}\t{first}\t{last}\t#{}\t{}x{}", p.res, p.width, p.height);
+                    }
+                }
+            }
+            CaptureCmd::Contents { folder, resource, out } => {
+                let capture = Capture::open(&folder)?;
+                let dir = out::prepare(&out)?;
+                println!("resource	first	count	bytes	format	width	height	depth	source_offset	file");
+                for id in resource.into_iter().collect::<BTreeSet<_>>() {
+                    let r = capture.resource(id).with_context(|| format!("resource {id} is not in the capture"))?;
+                    let mut pieces = capture.frame.contents.iter().filter(|c| c.res == id).peekable();
+                    if pieces.peek().is_none() {
+                        bail!("resource {id} has no saved contents at the start of the frame");
+                    }
+                    for piece in pieces {
+                        let path = dir.join(format!("{id}.{}.bin", piece.first));
+                        capture.write_saved_piece(piece, &path).with_context(|| format!("writing {}", path.display()))?;
+                        let d = &r.desc;
+                        let source = if piece.file == capture::ZERO { "zero".to_owned() } else { piece.file.to_string() };
+                        println!("{id}	{}	{}	{}	{}	{}	{}	{}	{source}	{}",
+                            piece.first, piece.count, piece.len, d.format, d.width, d.height, d.depth, path.display());
                     }
                 }
             }

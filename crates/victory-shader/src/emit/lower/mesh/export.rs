@@ -186,8 +186,8 @@ pub(crate) fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         (true, false) => ("storeVertexOutput", 171),
         (true, true) => ("storePrimitiveOutput", 172),
     };
-    let particle_scale = match (e.target, self.particle_knee, self.small_particle_weight, e.values) {
-        (Target::Color(0), Some(knee), Some(weight), [Some(r), Some(g), Some(b), _]) => {
+    let particle_scale = match (e.target, self.title_adjustment, self.small_particle_weight, e.values) {
+        (Target::Color(0), TitleAdjustment::ParticleKnee(knee), Some(weight), [Some(r), Some(g), Some(b), _]) => {
             Some(self.particle_light_scale([r, g, b], knee, weight)?)
         }
         _ => None,

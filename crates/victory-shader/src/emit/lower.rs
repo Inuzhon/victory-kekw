@@ -66,7 +66,7 @@ mod predicates;
 use super::{
     EarlyDepth, RayQueries, bitcode, builder_bounds, builder_fences, container, early_depth, early_depth_of,
     group_sync, helper_own, lds, loop_limit, memory_near, mesh_link, own_bits, rdna, shader,
-    shader_opt, wave, particle_knee, clear_glass_reflection_misses, rdna_float, sampler,
+    shader_opt, wave, particle_knee, clear_glass_reflection_misses, fog_scatter_scale, rdna_float, sampler,
 };
 
 // Instructions that read a lane mask (not EXEC implicitly, not a lane's

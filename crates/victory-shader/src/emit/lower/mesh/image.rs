@@ -288,7 +288,7 @@ pub(crate) fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Wh
         }
         // Initialise the alpha layer's missed samples before the screen-space resolve.
         // The title still selects which pixels to write, and water keeps its sky colour.
-        if let Some(param) = self.glass_miss_surface && let Val::I32(layer) = self.user(param, 0) {
+        if let TitleAdjustment::GlassMissSurface(param) = self.title_adjustment && let Val::I32(layer) = self.user(param, 0) {
             let alpha = self.s.m.i32(1);
             let clear = self.s.m.cmp(c, pred::EQ, layer, alpha);
             let zero = self.s.m.f32(0);

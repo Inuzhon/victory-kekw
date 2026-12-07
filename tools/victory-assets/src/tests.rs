@@ -88,9 +88,14 @@ fn a_capture_draw_is_listed_probed_and_written_as_gltf() {
         },
         CaptureCmd::Info { folder: capture_dir.clone(), naming: naming.clone() },
         CaptureCmd::Frames { folder: capture_dir.clone(), json: true },
+        CaptureCmd::Contents { folder: capture_dir.clone(), resource: vec![1], out: out.clone() },
     ] {
         run(Cli { command: Command::Capture { command } }).unwrap();
     }
+    assert_eq!(
+        std::fs::read(out.join("1.0.bin")).unwrap(),
+        std::fs::read(capture_dir.join("contents.bin")).unwrap(),
+    );
     // A draw that is not there is an error, not a crash.
     let missing = run(Cli {
         command: Command::Capture { command: CaptureCmd::Probe { folder: capture_dir.clone(), draw: "0:9".into(), naming: naming.clone() } },

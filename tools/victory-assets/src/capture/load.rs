@@ -71,6 +71,26 @@ impl Capture {
         read_at(&self.folder.join("shaders.bin"), code.at, code.len)
     }
 
+    /// Writes a piece exactly as the recorder saved it, including texture row padding.
+    pub fn write_saved_piece(&self, piece: &Content, to: &Path) -> Result<()> {
+        if piece.file == ZERO {
+            std::fs::File::create_new(to)?.set_len(piece.len)?;
+            return Ok(());
+        }
+        let mut data = std::fs::File::open(self.folder.join("contents.bin"))?;
+        let length = data.metadata()?.len();
+        if piece.file.checked_add(piece.len).is_none_or(|end| end > length) {
+            bail!("saved contents of resource {} are truncated", piece.res);
+        }
+        data.seek(SeekFrom::Start(piece.file))?;
+        let mut file = std::fs::File::create_new(to)?;
+        let written = std::io::copy(&mut data.take(piece.len), &mut file)?;
+        if written != piece.len {
+            bail!("saved contents of resource {} are truncated", piece.res);
+        }
+        Ok(())
+    }
+
     /// A buffer's bytes as they were for the command `at` (`<place>:<command>`;
     /// the end of the frame when not given): what it held at the start of the
     /// frame, what the CPU put into it before each submission up to that one,

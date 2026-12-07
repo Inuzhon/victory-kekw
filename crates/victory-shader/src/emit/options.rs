@@ -29,6 +29,20 @@ pub fn particle_knee() -> Option<f32> {
     })
 }
 
+
+/// Scale the final integrated fog radiance in the no-ray-tracing path. A
+/// value of one leaves the title's composition in place.
+pub fn fog_scatter_scale() -> Option<f32> {
+    static SCALE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if !bvh_miss() || hw_rt() {
+            return None;
+        }
+        std::env::var("VICTORY_FOG_SCATTER").ok()?.parse::<f32>().ok()
+            .filter(|value| (0.0..1.0).contains(value))
+    })
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.

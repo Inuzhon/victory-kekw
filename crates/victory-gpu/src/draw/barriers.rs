@@ -131,7 +131,7 @@ pub(crate) fn execute_indirect(
         crate::pipeline::note_drop(self.pipeline as This);
         return false;
     };
-    if kind == DISPATCH && self.sky_miss_left_out(p) {
+    if kind == DISPATCH && self.sky_miss_left_out(list, p) {
         once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
         return false;
     }

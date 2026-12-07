@@ -506,7 +506,17 @@ pub(crate) fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Wh
                 "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                 "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                 "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                "v_mul_legacy_f32" => self.legacy_mul(a, bb),
+                "v_mul_legacy_f32" => {
+                    let r = self.legacy_mul(a, bb);
+                    // The first term of luminance(scattered light), in
+                    // the common output block after all fog branches.
+                    if let TitleAdjustment::FogScatter(scale) = self.title_adjustment && inst.machine.offset == 0x1760 {
+                        let scale = self.s.m.f32(scale.to_bits());
+                        self.s.m.bin(c, Bin::Mul, r, scale)
+                    } else {
+                        r
+                    }
+                }
                 "v_max_f32" => self.max_min(true, a, bb),
                 _ => self.max_min(false, a, bb),
             };
@@ -665,7 +675,7 @@ pub(crate) fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Wh
             float(self, rf)
         }
         "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
-            let (a, bb) = (f(self, 0)?, f(self, 1)?);
+            let (a, mut bb) = (f(self, 0)?, f(self, 1)?);
             let Some(Operand::Vector { reg, .. }) = v.dst else {
                 return Err("an accumulator");
             };
@@ -686,6 +696,20 @@ pub(crate) fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Wh
             if v.neg >> 2 & 1 != 0 {
                 let z = self.s.m.f32(0x8000_0000);
                 acc = self.s.m.bin(c, Bin::Sub, z, acc);
+            }
+            if let TitleAdjustment::FogScatter(scale) = self.title_adjustment {
+                let at = inst.machine.offset;
+                // Finish the luminance of the same scaled light. In
+                // the three RGB writes, scene * transmittance is the
+                // product and integrated scattering is the addend.
+                if matches!(at, 0x1770 | 0x1778 | 0x1784 | 0x1788 | 0x178c) {
+                    let scale = self.s.m.f32(scale.to_bits());
+                    if matches!(at, 0x1770 | 0x1778) {
+                        bb = self.s.m.bin(c, Bin::Mul, bb, scale);
+                    } else {
+                        acc = self.s.m.bin(c, Bin::Mul, acc, scale);
+                    }
+                }
             }
             let r = match name {
                 "v_fmac_f32" => self.fmad(a, bb, acc),

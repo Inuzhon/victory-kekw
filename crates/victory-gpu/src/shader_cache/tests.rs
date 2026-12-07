@@ -341,6 +341,7 @@ fn every_switch_of_the_translator_is_in_the_key() {
         "VICTORY_PORT_CBV",
         // #2156: keyed only when set, beside the fixed part (`particle_knee`).
         "VICTORY_PARTICLE_KNEE",
+        "VICTORY_FOG_SCATTER",
         // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.
         "VICTORY_HW_RT",
         // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
