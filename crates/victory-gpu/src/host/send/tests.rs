@@ -78,6 +78,7 @@ fn pack_copy_tasks_handles_empty_exact_and_zero_length() {
 }
 
 use super::*;
+use super::line::Line;
 use std::collections::VecDeque;
 
 const MIB: u64 = 1 << 20;
