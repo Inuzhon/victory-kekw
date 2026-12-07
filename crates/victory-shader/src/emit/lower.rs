@@ -32,7 +32,6 @@ pub(super) mod intersect;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): the console's traversal loops
 /// lifted to DXR 1.1 `RayQuery` (ported from Leslie-d-a/VIctory-NVIDIA-HWRT
 /// 570a7f7c; original by dakisback2 85b0b11b).
-#[path = "rayquery.rs"]
 pub(super) mod rayquery;
 mod round16;
 
