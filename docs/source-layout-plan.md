@@ -722,3 +722,45 @@ use super::*;
 | `crates/victory-hle/src/modules/xgameruntime.rs` | 620 | 186 | 434 |
 | `crates/victory-loader/src/windows.rs` | 617 | 43 | 574 |
 | `crates/victory-hle/src/modules/fidelityfx.rs` | 603 | 144 | 459 |
+
+## Состояние на 2026-12-07 (вечер)
+
+Тесты вынесены полностью (схема A) и интеграционные тесты B добавлены; P0 и P1 разбиты.
+`cargo xtask layout` сейчас: **1 367 файлов, 203 ≥600 строк, 54 >800**.
+`cargo test --workspace`, оба `clippy`-гейта и `cargo xtask policy` зелёные
+(флейки `valu_tests` и `two_clients_meet_through_one_host` пропускаются).
+
+Крупнейшие оставшиеся файлы:
+
+| файл | строк |
+|---|---:|
+| `crates/victory-shader/src/emit/lower/mesh/image.rs` | 1 563 |
+| `crates/victory-gpu/src/draw/textures.rs` | 1 547 |
+| `crates/victory-shader/src/emit/lower/valu/core.rs` | 1 298 |
+| `crates/victory-shader/src/emit/lower/rayquery/hit.rs` | 1 278 |
+| `tools/victory-mods-lua/src/api.rs` | 1 206 |
+| `crates/victory-gpu/src/streamline/fsr.rs` | 1 184 |
+| `crates/victory-hle/src/modules/gameinput/host.rs` | 1 096 |
+| `crates/victory-shader/src/emit/lower/userdata/memory.rs` | 1 084 |
+| `crates/victory-gpu/src/shadow/dirty.rs` | 1 067 |
+| `crates/victory-gpu/src/host/refresh.rs` | 1 067 |
+
+Дальше — два разных случая:
+
+1. **Много методов/функций.** Режется уже описанной процедурой: `move-items`
+   по именам, `move-methods2` по методам, затем сдвиг `super::` на уровень и
+   расширение видимости. Так разобраны десятки файлов; см. коммиты ветки.
+2. **Одна функция больше 800 строк** (`mesh/image.rs::image` 954,
+   `draw/textures.rs::heap_textures` 860, `valu/core.rs::valu_op` 1 084,
+   `rayquery/hit.rs::find_triangle_hit_info` 805). Здесь переносить нечего:
+   нужно выделять helper-методы внутри функции (параметры — используемые
+   поля/локальные значения), сохраняя байт-в-байт поведение и проверяя
+   тестами после каждого шага.
+
+Ловушка: не применять массовое расширение видимости (`sed` по
+`^(struct|const|static|fn) `) к файлам с сырыми строками шейдеров — оно
+правит HLSL внутри `r#"…"#`. Так был испорчен `LUMA` в `ambient/shaders.rs`;
+строки внутри шейдеров трогать нельзя.
+
+`cargo xtask layout --check` в CI пока не включён: гейт красный (54 файла),
+включать его нужно после того, как список выше опустеет.
