@@ -1,4 +1,5 @@
 use super::*;
+use victory_formats::xma;
 
 #[test]
 fn the_coprocessor_table_has_room_after_its_last_method() {

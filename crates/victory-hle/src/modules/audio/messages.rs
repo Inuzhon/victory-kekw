@@ -1,3 +1,4 @@
+use victory_formats::xma;
 use super::*;
 
 /// `VICTORY_XMA_DUMP=<dir>`: saves the context words (`<n>-<index>.ctx`)

@@ -25,7 +25,6 @@ use std::time::Instant;
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
-use victory_formats::xma;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
