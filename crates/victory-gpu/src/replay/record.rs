@@ -16,6 +16,43 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
+/// The object's own method.
+macro_rules! own {
+    ($this:ident, $vtbl:ident . $name:ident) => {
+        orig::<$vtbl>($this).$name
+    };
+}
+
+/// Sets a method of a table to a function of its type.
+macro_rules! set {
+    ($t:ident, $vtbl:ident . $name:ident = $f:expr) => {{
+        // The compiler checks the function's type here.
+        let _ = |v: &mut $vtbl| v.$name = $f;
+        $t[method!($vtbl.$name)] = $f as *const () as usize;
+    }};
+}
+
+/// Entries for methods that are not recorded: counted, and named in the
+/// capture's notes if they were called.
+macro_rules! not_recorded {
+    ($t:ident, $class:ident, $names:ident: $($vtbl:ident . $name:ident),* $(,)?) => {
+        const $names: &[(usize, &str)] = &[$((method!($vtbl.$name), stringify!($name))),*];
+        $($t[method!($vtbl.$name)] = noted_entry::<{ hook::$class * hook::SLOTS + method!($vtbl.$name) }>();)*
+    };
+}
+
+macro_rules! root_views {
+    ($($name:ident, $method:ident, $graphics:literal, $kind:ident;)*) => {$(
+        unsafe extern "system" fn $name(this: Ptr, param: u32, at: u64) {
+            // SAFETY: as above.
+            unsafe {
+                own!(this, ID3D12GraphicsCommandList_Vtbl.$method)(this, param, at);
+                note(this, |r| Cmd::RootView { graphics: $graphics, kind: slot::$kind, param, va: address(r, at) });
+            }
+        }
+    )*};
+}
+
 mod state;
 mod tables;
 mod create;
@@ -23,6 +60,8 @@ mod commands;
 
 pub(crate) use state::*;
 pub(crate) use tables::*;
+pub use state::on;
+pub use tables::{finished, name, present, start, unhook};
 pub(crate) use create::*;
 pub(crate) use commands::*;
 
@@ -37,8 +76,8 @@ use super::states::{self, Change, States};
 use super::wire::{self, ALL, Barrier, Cmd, Loc, NONE, Part, Place, Slot, Va, Wire, slot};
 use super::{gpu, pso, snap};
 
-type Ptr = *mut c_void;
-type Out = *mut *mut c_void;
+pub(crate) type Ptr = *mut c_void;
+pub(crate) type Out = *mut *mut c_void;
 
 /// What to record.
 #[derive(Clone, Debug)]
@@ -85,7 +124,7 @@ impl Settings {
 }
 
 /// A resource that lives.
-pub(super) struct Res {
+pub(crate) struct Res {
     pub(super) id: u32,
     pub(super) ptr: usize,
     pub(super) place: Place,
@@ -110,7 +149,7 @@ impl Res {
 }
 
 /// A descriptor heap: where it lies and what its slots hold.
-pub(super) struct Heap {
+pub(crate) struct Heap {
     pub(super) id: u32,
     pub(super) kind: i32,
     pub(super) count: u32,
@@ -193,7 +232,7 @@ impl Drop for Heap {
 }
 
 #[derive(Default)]
-pub(super) struct Heaps {
+pub(crate) struct Heaps {
     by_cpu: BTreeMap<usize, Arc<Heap>>,
     by_gpu: BTreeMap<u64, Arc<Heap>>,
 }
@@ -240,13 +279,13 @@ impl Heaps {
 }
 
 /// A command list's recording.
-pub(super) struct ListState {
+pub(crate) struct ListState {
     pub(super) kind: i32,
     inner: Mutex<ListInner>,
 }
 
 #[derive(Default)]
-struct ListInner {
+pub(crate) struct ListInner {
     /// Recorded from its reset on.
     whole: bool,
     bytes: Vec<u8>,
@@ -270,12 +309,12 @@ impl ListState {
     }
 }
 
-struct QueueState {
+pub(crate) struct QueueState {
     kind: i32,
 }
 
 /// Shader code, written to `shaders.bin` as it is met, once each.
-pub(super) struct Codes {
+pub(crate) struct Codes {
     file: Option<std::fs::File>,
     at: u64,
     index: HashMap<[u8; 32], u32>,
@@ -284,7 +323,7 @@ pub(super) struct Codes {
 
 /// Objects by their address: ids.
 #[derive(Default)]
-struct Ids([RwLock<HashMap<usize, u32>>; 32]);
+pub(crate) struct Ids([RwLock<HashMap<usize, u32>>; 32]);
 
 impl Ids {
     fn shard(&self, p: usize) -> &RwLock<HashMap<usize, u32>> {
@@ -304,7 +343,7 @@ impl Ids {
     }
 }
 
-pub(super) struct Recorder {
+pub(crate) struct Recorder {
     pub(super) settings: Settings,
     /// Where this process' capture goes.
     pub(super) folder: PathBuf,
@@ -342,14 +381,14 @@ pub(super) struct Recorder {
     pub(super) submits: Mutex<snap::Phase>,
 }
 
-static RECORDER: OnceLock<Recorder> = OnceLock::new();
+pub(crate) static RECORDER: OnceLock<Recorder> = OnceLock::new();
 
 thread_local! {
     static OURS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// While it lives, this thread's D3D12 calls are our own: not recorded.
-pub(super) struct Ours;
+pub(crate) struct Ours;
 
 impl Ours {
     pub(super) fn new() -> Ours {
@@ -368,7 +407,7 @@ impl Recorder {
 
 }
 
-struct Keeper<'a>(&'a Recorder);
+pub(crate) struct Keeper<'a>(&'a Recorder);
 
 impl pso::Keep for Keeper<'_> {
     fn root(&mut self, root: Ptr) -> u32 {
@@ -383,7 +422,7 @@ impl pso::Keep for Keeper<'_> {
 }
 
 /// Which object died.
-enum Gone {
+pub(crate) enum Gone {
     Resource { id: u32, ptr: usize, va: u64 },
     List { ptr: usize },
     Heap { id: u32, ptr: usize },
@@ -391,60 +430,27 @@ enum Gone {
 
 /// A COM object an object of D3D12's holds and lets go of when it dies.
 #[repr(C)]
-struct Notice {
+pub(crate) struct Notice {
     methods: *const NoticeTable,
     references: AtomicU32,
     what: Gone,
 }
 
 #[repr(C)]
-struct NoticeTable {
+pub(crate) struct NoticeTable {
     query: unsafe extern "system" fn(Ptr, *const GUID, Out) -> HRESULT,
     add: unsafe extern "system" fn(Ptr) -> u32,
     release: unsafe extern "system" fn(Ptr) -> u32,
 }
-static NOTICE: NoticeTable = NoticeTable {
+pub(crate) static NOTICE: NoticeTable = NoticeTable {
     query: notice_query,
     add: notice_add,
     release: notice_release,
 };
 
-/// Sets a method of a table to a function of its type.
-macro_rules! set {
-    ($t:ident, $vtbl:ident . $name:ident = $f:expr) => {{
-        // The compiler checks the function's type here.
-        let _ = |v: &mut $vtbl| v.$name = $f;
-        $t[method!($vtbl.$name)] = $f as *const () as usize;
-    }};
-}
 
-/// The object's own method.
-macro_rules! own {
-    ($this:ident, $vtbl:ident . $name:ident) => {
-        orig::<$vtbl>($this).$name
-    };
-}
 
-/// Entries for methods that are not recorded: counted, and named in the
-/// capture's notes if they were called.
-macro_rules! not_recorded {
-    ($t:ident, $class:ident, $names:ident: $($vtbl:ident . $name:ident),* $(,)?) => {
-        const $names: &[(usize, &str)] = &[$((method!($vtbl.$name), stringify!($name))),*];
-        $($t[method!($vtbl.$name)] = noted_entry::<{ hook::$class * hook::SLOTS + method!($vtbl.$name) }>();)*
-    };
-}
 
-macro_rules! root_views {
-    ($($name:ident, $method:ident, $graphics:literal, $kind:ident;)*) => {$(
-        unsafe extern "system" fn $name(this: Ptr, param: u32, at: u64) {
-            // SAFETY: as above.
-            unsafe {
-                own!(this, ID3D12GraphicsCommandList_Vtbl.$method)(this, param, at);
-                note(this, |r| Cmd::RootView { graphics: $graphics, kind: slot::$kind, param, va: address(r, at) });
-            }
-        }
-    )*};
-}
 root_views! {
     cbv_compute, SetComputeRootConstantBufferView, false, CBV;
     cbv_graphics, SetGraphicsRootConstantBufferView, true, CBV;

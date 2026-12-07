@@ -20,7 +20,7 @@ mod build;
 mod cfg;
 mod effects;
 
-pub(crate) use build::*;
+pub use build::*;
 pub(crate) use cfg::*;
 pub(crate) use effects::*;
 

@@ -42,7 +42,7 @@ mod inflate;
 mod scratch;
 mod types;
 
-pub(crate) use factory::*;
+pub use factory::*;
 pub(crate) use file::*;
 pub(crate) use scheduler::*;
 pub(crate) use trace::*;

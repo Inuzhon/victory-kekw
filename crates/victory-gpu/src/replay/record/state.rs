@@ -11,11 +11,11 @@ pub(crate) fn parse_at(text: &str) -> At {
     }
 }
 
-pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn read<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+pub(crate) fn read<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -24,13 +24,13 @@ pub(crate) fn write<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 /// A COM object named by its address, without a reference.
-pub(super) fn borrow<T: Interface>(p: Ptr) -> ManuallyDrop<T> {
+pub(crate) fn borrow<T: Interface>(p: Ptr) -> ManuallyDrop<T> {
     // SAFETY: the caller's live object; never released here.
     ManuallyDrop::new(unsafe { T::from_raw(p) })
 }
 
 /// The recorder, if it is on.
-pub(super) fn recorder() -> Option<&'static Recorder> {
+pub(crate) fn recorder() -> Option<&'static Recorder> {
     RECORDER.get()
 }
 
@@ -51,7 +51,7 @@ pub(crate) fn ours() -> bool {
 
 
 impl Recorder {
-pub(super) fn new(settings: Settings) -> std::io::Result<Recorder> {
+pub(crate) fn new(settings: Settings) -> std::io::Result<Recorder> {
     std::fs::create_dir_all(&settings.folder)?;
     let mut n = 1;
     let folder = loop {
@@ -97,16 +97,16 @@ pub(super) fn new(settings: Settings) -> std::io::Result<Recorder> {
     })
 }
 
-pub(super) fn id(&self) -> u32 {
+pub(crate) fn id(&self) -> u32 {
     self.next.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Notes something that is not in the capture.
-pub(super) fn problem(&self, what: &str) {
+pub(crate) fn problem(&self, what: &str) {
     self.problem_times(what, 1);
 }
 
-pub(super) fn problem_times(&self, what: &str, n: u64) {
+pub(crate) fn problem_times(&self, what: &str, n: u64) {
     let mut problems = lock(&self.problems);
     let seen = problems.entry(what.to_owned()).or_insert(0);
     if *seen == 0 {
@@ -116,7 +116,7 @@ pub(super) fn problem_times(&self, what: &str, n: u64) {
 }
 
 /// The problems so far.
-pub(super) fn problems(&self) -> Vec<String> {
+pub(crate) fn problems(&self) -> Vec<String> {
     lock(&self.problems)
         .iter()
         .map(|(what, n)| {
@@ -129,22 +129,22 @@ pub(super) fn problems(&self) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn arm(&self, on: bool) {
+pub(crate) fn arm(&self, on: bool) {
     self.armed.store(on, Ordering::SeqCst);
 }
 
-pub(super) fn device(&self) -> Option<ID3D12Device> {
+pub(crate) fn device(&self) -> Option<ID3D12Device> {
     lock(&self.device).clone()
 }
 
 /// Whether a list was made through the hooked device (the swap chain may
 /// have others).
-pub(super) fn knows(&self, p: Ptr) -> bool {
+pub(crate) fn knows(&self, p: Ptr) -> bool {
     read(&self.lists).contains_key(&(p as usize))
 }
 
 /// The state of a list, if its methods are still ours.
-pub(super) fn list(&self, p: Ptr) -> Option<Arc<ListState>> {
+pub(crate) fn list(&self, p: Ptr) -> Option<Arc<ListState>> {
     let state = read(&self.lists).get(&(p as usize)).cloned()?;
     // SAFETY: a live list: it is being submitted.
     if !unsafe { hook::ours(p) } {
@@ -155,7 +155,7 @@ pub(super) fn list(&self, p: Ptr) -> Option<Arc<ListState>> {
 }
 
 /// The buffer an address lies in.
-pub(super) fn va(&self, address: u64) -> Va {
+pub(crate) fn va(&self, address: u64) -> Va {
     if address == 0 {
         return Va::Null {};
     }
@@ -169,7 +169,7 @@ pub(super) fn va(&self, address: u64) -> Va {
 }
 
 /// The id of an object, [`NONE`] for null; an unknown one is a problem.
-pub(super) fn object(&self, p: Ptr, what: &str) -> u32 {
+pub(crate) fn object(&self, p: Ptr, what: &str) -> u32 {
     if p.is_null() {
         return NONE;
     }
@@ -181,7 +181,7 @@ pub(super) fn object(&self, p: Ptr, what: &str) -> u32 {
 
 /// The id of a resource; one not seen made (a swap chain's buffer) is
 /// taken in now.
-pub(super) fn resource(&self, p: Ptr) -> u32 {
+pub(crate) fn resource(&self, p: Ptr) -> u32 {
     if p.is_null() {
         return NONE;
     }
@@ -192,7 +192,7 @@ pub(super) fn resource(&self, p: Ptr) -> u32 {
 }
 
 /// Takes a new resource in.
-pub(super) fn add(&self, p: Ptr, place: Place, made_in: i32, clear: Option<[u32; 5]>) -> u32 {
+pub(crate) fn add(&self, p: Ptr, place: Place, made_in: i32, clear: Option<[u32; 5]>) -> u32 {
     let object = borrow::<ID3D12Resource>(p);
     // SAFETY: a live resource.
     let d = unsafe { object.GetDesc() };
@@ -255,7 +255,7 @@ pub(super) fn add(&self, p: Ptr, place: Place, made_in: i32, clear: Option<[u32;
     id
 }
 
-pub(super) fn gone(&self, what: &Gone) {
+pub(crate) fn gone(&self, what: &Gone) {
     match *what {
         Gone::Resource { id, ptr, va } => {
             // The memory goes whatever we hold: letting go of it later
@@ -288,7 +288,7 @@ pub(super) fn gone(&self, what: &Gone) {
 }
 
 /// Has us told when an object dies.
-pub(super) fn tell_gone(&self, object: &impl Interface, what: Gone) {
+pub(crate) fn tell_gone(&self, object: &impl Interface, what: Gone) {
     const KEY: GUID = GUID::from_u128(0x3d0d5c1e_7a1b_4a53_9a3e_5f2b1e6b9c41);
     let notice = Box::into_raw(Box::new(Notice {
         methods: &NOTICE,
@@ -309,7 +309,7 @@ pub(super) fn tell_gone(&self, object: &impl Interface, what: Gone) {
     }
 }
 
-pub(super) fn view(&self, at: usize) -> Slot {
+pub(crate) fn view(&self, at: usize) -> Slot {
     match read(&self.descriptors).cpu(at) {
         Some((h, i)) => h.get(i),
         None => {
@@ -319,7 +319,7 @@ pub(super) fn view(&self, at: usize) -> Slot {
     }
 }
 
-pub(super) fn set_view(&self, at: usize, s: &Slot) {
+pub(crate) fn set_view(&self, at: usize, s: &Slot) {
     let all = read(&self.descriptors);
     let Some((h, i)) = all.cpu(at) else {
         drop(all);
@@ -331,13 +331,13 @@ pub(super) fn set_view(&self, at: usize, s: &Slot) {
 }
 
 /// After slots were written: noted if a frame is being captured.
-pub(super) fn wrote(&self, h: &Heap, first: u32, n: u32) {
+pub(crate) fn wrote(&self, h: &Heap, first: u32, n: u32) {
     if h.visible() && self.watching.load(Ordering::SeqCst) {
         lock(&self.writes).push((h.id, first, n));
     }
 }
 
-pub(super) fn copy_views(&self, to: usize, from: usize, n: u32) {
+pub(crate) fn copy_views(&self, to: usize, from: usize, n: u32) {
     let all = read(&self.descriptors);
     let (Some((a, i)), Some((b, j))) = (all.cpu(to), all.cpu(from)) else {
         drop(all);
@@ -350,7 +350,7 @@ pub(super) fn copy_views(&self, to: usize, from: usize, n: u32) {
     self.wrote(a, i, n);
 }
 
-pub(super) fn code(&self, bytes: &[u8]) -> u32 {
+pub(crate) fn code(&self, bytes: &[u8]) -> u32 {
     use std::io::Write;
     let hash = *blake3::hash(bytes).as_bytes();
     let mut codes = lock(&self.codes);
@@ -378,14 +378,14 @@ pub(super) fn code(&self, bytes: &[u8]) -> u32 {
     i
 }
 
-pub(super) fn pipeline(&self, p: Ptr, parts: Vec<Part>) {
+pub(crate) fn pipeline(&self, p: Ptr, parts: Vec<Part>) {
     let id = self.id();
     lock(&self.pipelines).insert(id, Arc::new(parts));
     self.ids.set(p as usize, id);
 }
 
 /// `name` is an object's, for reports.
-pub(super) fn name(&self, p: Ptr, name: &str) {
+pub(crate) fn name(&self, p: Ptr, name: &str) {
     if let Some(id) = self.ids.get(p as usize) {
         lock(&self.names).insert(id, name.to_owned());
     }

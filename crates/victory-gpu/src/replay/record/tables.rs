@@ -408,7 +408,7 @@ pub(crate) fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'sta
 }
 
 /// How often each method that is not recorded was called so far.
-pub(super) fn not_recorded_calls() -> Vec<(String, u64)> {
+pub(crate) fn not_recorded_calls() -> Vec<(String, u64)> {
     let mut t = [0; hook::SLOTS];
     let mut all = Vec::new();
     for (class, of, names) in [

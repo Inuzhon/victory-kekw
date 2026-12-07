@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 pub fn use_decoded_cache(dir: std::path::PathBuf) {
     disk_cache::open(dir);
 }

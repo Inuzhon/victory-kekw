@@ -193,53 +193,53 @@ pub(crate) enum C {
     UavQuiet,
 }
 // (Raised from 80 when the PR wave took the counters past it.)
-const COUNTERS: usize = 128;
+pub(crate) const COUNTERS: usize = 128;
 /// One of some sets of counters, each in lines of the processor's memory of
 /// its own: a set for all threads had them wait for each other's lines at
 /// every list call (what counts here is summed up for the log alone).
 #[repr(align(64))]
-struct Bank<const N: usize>([AtomicU64; N]);
+pub(crate) struct Bank<const N: usize>([AtomicU64; N]);
 
 /// The sets.
-const BANKS: usize = 32;
+pub(crate) const BANKS: usize = 32;
 
-static COUNT: [Bank<COUNTERS>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
+pub(crate) static COUNT: [Bank<COUNTERS>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
-static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
+pub(crate) type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+pub(crate) static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
 
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
-static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
+pub(crate) static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
 
 /// The longest wait for the card since the last line: microseconds, and
 /// what ran (lists and pipelines).
-static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
+pub(crate) static LONGEST: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 /// The waits for the card since the last line by what ran (lists and
 /// pipelines): how many, and their microseconds.
-static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
+pub(crate) static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
 
 /// With `VICTORY_GPU_TIMING`: the commands' time on the card since the last
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
-static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+pub(crate) static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
 /// The commands of each key of [`COMMANDS_BY_WORK`] by their size (a
 /// dispatch's groups, a draw's counts, an indirect command's kind and
 /// most records): how many, and their microseconds.
-static COMMAND_SIZES: Mutex<Option<HashMap<String, HashMap<String, (u64, u64)>>>> = Mutex::new(None);
+pub(crate) static COMMAND_SIZES: Mutex<Option<HashMap<String, HashMap<String, (u64, u64)>>>> = Mutex::new(None);
 
 /// The barriers of the title's groups by `(kind, [sync before, sync after,
 /// access before, access after])`, counted.
-static GROUP_BARRIERS: Mutex<Option<HashMap<(u32, [u32; 4]), u64>>> = Mutex::new(None);
+pub(crate) static GROUP_BARRIERS: Mutex<Option<HashMap<(u32, [u32; 4]), u64>>> = Mutex::new(None);
 
-static BARRIER_TEST: AtomicU8 = AtomicU8::new(0);
+pub(crate) static BARRIER_TEST: AtomicU8 = AtomicU8::new(0);
 
 /// Per range compared after a submission (start, length): times, and the
 /// bytes of it written back to the title.
-static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
+pub(crate) static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(None);
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
 /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
@@ -249,16 +249,16 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// runtime and of the driver alike (3.5 GB in run 60's gameplay, growing by
 /// some 2 MB a frame, and nothing said whose): this says which part is
 /// ours. Bigger blocks are allocations of their own in the map.
-static OWN: [Bank<8>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 8]) }; BANKS];
+pub(crate) static OWN: [Bank<8>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; 8]) }; BANKS];
 
 /// Our own blocks of [`BIG`] bytes and more alive now: where each is (0:
 /// none) and its bytes. The memory map lists the process's big allocations
 /// by size without saying whose they are (run 65: one of 544 MB, one of
 /// 401 MB, two of 174 MB, two of 115 MB); the sizes here say which of them
 /// are ours.
-static BIG_AT: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
-static BIG_BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-const BIG: usize = 32 << 20;
+pub(crate) static BIG_AT: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic::AtomicUsize::new(0) }; 64];
+pub(crate) static BIG_BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+pub(crate) const BIG: usize = 32 << 20;
 
 thread_local! {
     /// Set while [`name_big`] logs: what it allocates is not named again.
@@ -272,7 +272,7 @@ thread_local! {
 /// gate it was still routed through `Counting`, so every allocation paid
 /// two atomics plus a small-block branch for stats nobody read.
 #[cfg(any(feature = "diagnostics", test))]
-struct Counting;
+pub(crate) struct Counting;
 
 // SAFETY: every call goes to mimalloc unchanged; only
 // counters are kept beside it.
@@ -320,7 +320,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
 #[cfg(any(feature = "diagnostics", test))]
 #[global_allocator]
-static HEAP: Counting = Counting;
+pub(crate) static HEAP: Counting = Counting;
 
 #[cfg(test)]
 mod command_tests;
@@ -337,7 +337,7 @@ use crate::procmem::system_memory;
 /// line: how many there are, what they have committed, and how much of it
 /// is in the PC's memory.
 #[derive(Default)]
-struct Group {
+pub(crate) struct Group {
     count: u64,
     committed: u64,
     present: u64,
@@ -347,7 +347,7 @@ struct Group {
 /// ([`crate::resource::census`], [`crate::resource::targets_census`]), when
 /// it was taken and how long it took.
 #[derive(Clone, Copy)]
-struct Census {
+pub(crate) struct Census {
     textures: [u64; 10],
     targets: [u64; 16],
     at: std::time::Instant,
@@ -355,24 +355,24 @@ struct Census {
     inline: bool,
 }
 
-static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
+pub(crate) static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
 
 /// Textures walked under one hold of the textures' lock by the census's
 /// own thread (~0.5 ms at the ~130 ns a texture the inline walk took).
-const CENSUS_CHUNK: usize = 4096;
+pub(crate) const CENSUS_CHUNK: usize = 4096;
 
 /// When the last frame was presented and when the last submission returned
 /// ([`now_us`]), and whether a list call and a submission followed that
 /// present yet.
-static PRESENTED_AT: AtomicU64 = AtomicU64::new(0);
-static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
-static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub(crate) static PRESENTED_AT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SUBMITTED_AT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RECORDED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub(crate) static SUBMITTED_SINCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// What a thread that submits did between its submissions and in them
 /// (microseconds; list calls in nanoseconds).
 #[derive(Default, Clone, Copy)]
-struct Submitter {
+pub(crate) struct Submitter {
     submissions: u64,
     /// From a submission's return to the next one's call: wall time, of it
     /// the thread running (user, kernel), and inside our list calls.
@@ -388,8 +388,8 @@ struct Submitter {
 
 /// By thread: the submitting threads, and list-call time (nanoseconds,
 /// calls) of every recording thread.
-static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
-static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+pub(crate) static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
+pub(crate) static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
@@ -404,7 +404,7 @@ thread_local! {
 }
 
 /// [`by_method`]'s counts of all threads: method, calls, nanoseconds.
-static BY_METHOD: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+pub(crate) static BY_METHOD: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// This thread's counts since it last gave them to [`BY_METHOD`], and
@@ -416,7 +416,7 @@ thread_local! {
 mod method_name_tests;
 
 /// The submissions being prepared now.
-static INSIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static INSIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(test)]
 mod memory_map_tests;

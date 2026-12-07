@@ -1,4 +1,4 @@
-use super::super::{block_class, owned};
+use super::{block_class, owned};
 use std::sync::atomic::Ordering::Relaxed;
 
 #[test]
@@ -17,15 +17,15 @@ fn blocks_count_in_their_size_class() {
 fn big_blocks_are_listed_while_they_live() {
     let size = (48usize << 20) + 4096;
     let listed = |at: usize| {
-        super::super::BIG_AT
+        super::BIG_AT
             .iter()
-            .zip(&super::super::BIG_BYTES)
+            .zip(&super::BIG_BYTES)
             .any(|(place, bytes)| place.load(Relaxed) == at && bytes.load(Relaxed) == size as u64)
     };
     let block = vec![0u8; size];
     let at = block.as_ptr() as usize;
     assert!(listed(at));
-    assert!(super::super::big_blocks().contains("48.00"));
+    assert!(super::big_blocks().contains("48.00"));
     drop(block);
     assert!(!listed(at));
 }

@@ -19,6 +19,8 @@ mod ui;
 mod ecs;
 mod install;
 
+pub use install::*;
+
 pub(crate) use look::*;
 pub(crate) use map::*;
 pub(crate) use ui::*;
