@@ -24,16 +24,18 @@
   `draw.rs` 10 467 → 728.
 - **P1 начат**: `rayquery.rs` 7 590 → 119, `resource.rs` 6 477 → 321,
   `watch.rs` 4 914 → 599, `gameinput.rs` 4 696 → 175, `xmem.rs` 4 295 → 547,
-  `hwrt.rs` 4 452 → 252, `list.rs` 4 330 → 290.
+  `hwrt.rs` 4 452 → 252, `list.rs` 4 330 → 290,
+  `streamline.rs` 3 583 → 134.
 - Гейты на момент записи: `cargo test --workspace --locked` (без медленных
   `valu_tests` и известного флейка `two_clients_meet_through_one_host`) зелёный;
   оба clippy-гейта (`--all-targets` и `--all-features`) зелёные;
   `cargo xtask policy` зелёный; `cargo xtask layout` показывает
-  **229 файлов ≥600 и 114 файлов >800**.
+  **174 файла ≥600 и 115 файлов >800** (часть из них — новые файлы, созданные
+  самим разбиением: их надо делить второй раз).
 
 Осталось (следующая сессия начинает отсюда):
 
-1. Доразбить 114 файлов >800. Крупнейшие: `shader/emit/bitcode/opt.rs` 3 878,
+1. Доразбить 115 файлов >800. Крупнейшие: `shader/emit/bitcode/opt.rs` 3 878,
    `gpu/replay/play.rs` 3 654, `gpu/streamline.rs` 3 583,
    `gpu/descriptor/host/heap.rs` 3 345, `gpu/texture.rs` 3 343,
    `gpu/descriptor.rs` 3 109, `hle/modules/dstorage.rs` 3 099,
