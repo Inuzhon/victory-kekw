@@ -60,7 +60,7 @@ fn the_card_reads_and_writes_buffers_cut_from_blocks() {
     if !buffers_on() {
         return;
     }
-    const LEN: usize = 100_000;
+    pub(crate) const LEN: usize = 100_000;
     let device = &host.device;
     // Two of each, so that the second lies past the first in its block.
     let _first_upload = cpu_buffer(device, CpuBuffer::Upload, LEN as u64).expect("an upload buffer");
@@ -111,8 +111,8 @@ fn acceptance_buffers_cut_from_blocks() {
     if !buffers_on() {
         return;
     }
-    const N: usize = 256;
-    const SIZE: u64 = 64 << 10;
+    pub(crate) const N: usize = 256;
+    pub(crate) const SIZE: u64 = 64 << 10;
     let best_of = |work: &mut dyn FnMut()| {
         (0..3)
             .map(|_| {
@@ -776,7 +776,7 @@ fn threads_that_place_textures_at_once_make_blocks_and_keep_their_pieces_apart()
 #[test]
 fn threads_that_stage_at_once_get_zeroed_pieces_of_their_own() {
     let Some(host) = crate::host::host() else { return };
-    const BYTES: usize = 8 << 20;
+    pub(crate) const BYTES: usize = 8 << 20;
     // Bytes looked at: upload memory is write-combined, and the CPU
     // reads it slowly. One in every 4 KiB, and the last.
     let looked = |data: *mut u8| (0..BYTES).step_by(4096).chain([BYTES - 1]).map(move |i| unsafe { *data.add(i) });
