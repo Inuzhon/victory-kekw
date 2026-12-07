@@ -16,8 +16,8 @@ pub(crate) const SHADER_READ: D3D12_RESOURCE_STATES =
 
 #[derive(Clone, Copy)]
 pub(crate) struct ThirdRegion {
-    bounds: [u32; 4],
-    frames: usize,
+    pub(crate) bounds: [u32; 4],
+    pub(crate) frames: usize,
 }
 
 pub(crate) fn requested_frames(frames: Option<&str>) -> Option<usize> {
@@ -29,7 +29,7 @@ pub(crate) fn requested_frames(frames: Option<&str>) -> Option<usize> {
 }
 
 impl ThirdRegion {
-    fn parse(region: &str, frames: Option<&str>, arguments: bool) -> Option<Self> {
+    pub(crate) fn parse(region: &str, frames: Option<&str>, arguments: bool) -> Option<Self> {
         let mut coordinates = region.split(',');
         let [Some(x0), Some(y0), Some(x1), Some(y1)] = std::array::from_fn(|_| coordinates.next()?.trim().parse::<u32>().ok())
             else { return None };
@@ -41,7 +41,7 @@ impl ThirdRegion {
         (frames != 0).then_some(Self { bounds: [x0, y0, x1, y1], frames })
     }
 
-    fn fits(self, [width, height]: [u32; 2]) -> bool {
+    pub(crate) fn fits(self, [width, height]: [u32; 2]) -> bool {
         self.bounds[2] <= width && self.bounds[3] <= height
     }
 }
@@ -55,7 +55,7 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         static MODE: OnceLock<Mode> = OnceLock::new();
         *MODE.get_or_init(|| {
             let region = std::env::var_os("VICTORY_DLSS_CAPTURE_THIRD_REGION");
@@ -86,7 +86,7 @@ impl Mode {
 
 /// Four RGBA8 readbacks with one aligned row footprint each.
 pub(crate) fn third_draw_bytes(width: u32, height: u32) -> u64 {
-    4 * u64::from(super::rgba8_readback_pitch(width)) * u64::from(height)
+    4 * u64::from(super::super::rgba8_readback_pitch(width)) * u64::from(height)
 }
 
 pub(crate) fn third_region_bytes(width: u32, height: u32, arguments: bool) -> u64 {
@@ -99,19 +99,19 @@ pub(crate) fn third_args_enabled() -> bool {
 }
 
 pub(crate) struct Selection {
-    next_poll: Option<Instant>,
-    bursts: usize,
-    remaining: usize,
-    gbuffer_copies: usize,
-    gbuffer_depths: usize,
-    gbuffer_pre_resolves: usize,
-    early_rt1_copies: usize,
-    third_draw_copies: usize,
-    third_draw_bytes: u64,
-    third_draw_present: u64,
-    third_windows: Vec<[u64; 2]>,
-    cbv_draws: usize,
-    cbv_present: (u64, usize),
+    pub(crate) next_poll: Option<Instant>,
+    pub(crate) bursts: usize,
+    pub(crate) remaining: usize,
+    pub(crate) gbuffer_copies: usize,
+    pub(crate) gbuffer_depths: usize,
+    pub(crate) gbuffer_pre_resolves: usize,
+    pub(crate) early_rt1_copies: usize,
+    pub(crate) third_draw_copies: usize,
+    pub(crate) third_draw_bytes: u64,
+    pub(crate) third_draw_present: u64,
+    pub(crate) third_windows: Vec<[u64; 2]>,
+    pub(crate) cbv_draws: usize,
+    pub(crate) cbv_present: (u64, usize),
 }
 
 pub(crate) static SELECTION: Mutex<Selection> = Mutex::new(Selection::new());
@@ -124,7 +124,7 @@ pub(crate) fn folder() -> Option<&'static Path> {
 }
 
 impl Selection {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             next_poll: None,
             bursts: 0,
@@ -142,7 +142,7 @@ impl Selection {
         }
     }
 
-    fn requested(&mut self, folder: &Path) -> bool {
+    pub(crate) fn requested(&mut self, folder: &Path) -> bool {
         let now = Instant::now();
         if self.bursts >= 2 || self.next_poll.is_some_and(|due| now < due) {
             return false;
@@ -170,14 +170,14 @@ impl Selection {
         }
     }
 
-    fn active(&self, near_present: u64) -> bool {
+    pub(crate) fn active(&self, near_present: u64) -> bool {
         self.third_windows.last().map_or(self.remaining != 0, |&[first, last]| {
             (first..=last).contains(&near_present.saturating_add(1))
         })
     }
 }
 
-pub(super) fn poll_capture_window(presented: u64) {
+pub(crate) fn poll_capture_window(presented: u64) {
     slots::close_after(presented);
     let (frames, region) = match Mode::from_env() {
         Mode::Region(region) if third_draw_enabled() => (region.frames, Some(region.bounds)),
@@ -224,9 +224,9 @@ pub(crate) fn claim() -> bool {
 }
 
 pub(crate) struct Readback {
-    buffer: ID3D12Resource,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    bytes_per_pixel: usize,
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) bytes_per_pixel: usize,
 }
 
 pub(crate) fn copy(list: &HostList, title: This, texture: &ID3D12Resource, state: u32) -> Option<Readback> {
@@ -247,7 +247,7 @@ pub(crate) fn copy(list: &HostList, title: This, texture: &ID3D12Resource, state
 /// The caller has already made this subresource a copy source.
 pub(crate) fn copy_source(list: &HostList, texture: &ID3D12Resource, bytes_per_pixel: usize) -> Option<Readback> {
     let host = crate::host::host_made()?;
-    let (buffer, footprint) = super::read_back(&host.device, &list.list, texture)?;
+    let (buffer, footprint) = super::super::read_back(&host.device, &list.list, texture)?;
     // The copy runs even if the other texture or the evaluation fails.
     list.keep(&buffer);
     Some(Readback { buffer, footprint, bytes_per_pixel })
@@ -300,9 +300,9 @@ pub(crate) fn gbuffer_pre_resolve_enabled() -> bool {
 }
 
 pub(crate) struct ResolveConsumer {
-    shader: &'static str,
-    stage: &'static str,
-    prefix: &'static str,
+    pub(crate) shader: &'static str,
+    pub(crate) stage: &'static str,
+    pub(crate) prefix: &'static str,
 }
 
 pub(crate) static EARLY_RT1_CONSUMER: ResolveConsumer = ResolveConsumer {
@@ -326,9 +326,9 @@ pub(crate) fn gbuffer_pre_resolve_consumer() -> &'static ResolveConsumer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GBufferTargets {
-    serials: [u64; 2],
-    depth_serial: Option<u64>,
-    shader: &'static str,
+    pub(crate) serials: [u64; 2],
+    pub(crate) depth_serial: Option<u64>,
+    pub(crate) shader: &'static str,
 }
 
 pub(crate) static GBUFFER_TARGETS: Mutex<VecDeque<GBufferTargets>> = Mutex::new(VecDeque::new());
@@ -364,5 +364,3 @@ pub(crate) fn note_skin_targets(pipeline: &crate::pipeline::host::HostPipeline, 
     }
     known.push_back(pair);
 }
-
-#[derive(PartialEq, Eq)]

@@ -1,14 +1,14 @@
 use super::*;
 
 impl Submission {
-    fn metadata(self) -> String {
+    pub(crate) fn metadata(self) -> String {
         format!("submission={}\nsubmission_list={}\nsubmission_queue={:#x}\n", self.number, self.list, self.queue)
     }
 }
 
 /// Paired colour and depth captures retain the recent Present boundaries so
 /// another readback on the same queue can be matched by its submission.
-pub(super) fn paired_window(frame: u64) -> bool {
+pub(crate) fn paired_window(frame: u64) -> bool {
     let until = PRESENT_LOG_UNTIL.load(Relaxed);
     until != 0 && frame <= until
 }
@@ -23,17 +23,17 @@ pub(crate) fn present_boundary(frame: u64, last_submission: u64, queue: usize) {
 }
 
 pub(crate) struct Pair {
-    id: u64,
-    near_present: u64,
-    utc_us: u128,
-    capture_order: u64,
-    submission: Option<Submission>,
-    render: [u32; 2],
-    display: [u32; 2],
-    pre_exposure: f32,
-    input: Readback,
-    output: Readback,
-    depth: Option<(Readback, bool)>,
+    pub(crate) id: u64,
+    pub(crate) near_present: u64,
+    pub(crate) utc_us: u128,
+    pub(crate) capture_order: u64,
+    pub(crate) submission: Option<Submission>,
+    pub(crate) render: [u32; 2],
+    pub(crate) display: [u32; 2],
+    pub(crate) pre_exposure: f32,
+    pub(crate) input: Readback,
+    pub(crate) output: Readback,
+    pub(crate) depth: Option<(Readback, bool)>,
 }
 
 impl Pair {
@@ -62,15 +62,15 @@ impl Pair {
 }
 
 impl Readback {
-    fn extent(&self) -> [u32; 2] {
+    pub(crate) fn extent(&self) -> [u32; 2] {
         [self.footprint.Footprint.Width, self.footprint.Footprint.Height]
     }
 
-    fn pixels(&self) -> windows::core::Result<Vec<u8>> {
+    pub(crate) fn pixels(&self) -> windows::core::Result<Vec<u8>> {
         self.pixels_prefix(self.bytes_per_pixel)
     }
 
-    fn pixels_prefix(&self, stored_bytes: usize) -> windows::core::Result<Vec<u8>> {
+    pub(crate) fn pixels_prefix(&self, stored_bytes: usize) -> windows::core::Result<Vec<u8>> {
         let f = self.footprint.Footprint;
         let offset = self.footprint.Offset as usize;
         let pitch = f.RowPitch as usize;
@@ -103,13 +103,13 @@ impl Readback {
 }
 
 pub(crate) struct ImageCapture {
-    stage: &'static str,
-    id: u64,
-    metadata: String,
-    first: (&'static str, Vec<u8>),
-    second: Option<(&'static str, Vec<u8>)>,
-    extra: Vec<(&'static str, Vec<u8>)>,
-    arguments: Option<[u8; MESH_ARGUMENT_BYTES]>,
+    pub(crate) stage: &'static str,
+    pub(crate) id: u64,
+    pub(crate) metadata: String,
+    pub(crate) first: (&'static str, Vec<u8>),
+    pub(crate) second: Option<(&'static str, Vec<u8>)>,
+    pub(crate) extra: Vec<(&'static str, Vec<u8>)>,
+    pub(crate) arguments: Option<[u8; MESH_ARGUMENT_BYTES]>,
 }
 
 pub(crate) fn publish(pair: ImageCapture) {
@@ -386,5 +386,3 @@ pub(crate) fn write_capture(folder: &Path, pair: &ImageCapture) -> io::Result<()
     }
     Ok(())
 }
-
-#[cfg(test)]

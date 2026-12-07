@@ -196,7 +196,7 @@ struct Recorder {
 static RECORDING: Mutex<Option<Recorder>> = Mutex::new(None);
 static END: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| crate::switch::on(SETTING))
 }
@@ -256,7 +256,7 @@ impl NewUpload {
     }
 }
 
-pub(super) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
+pub(crate) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
     if !enabled() {
         return;
     }
@@ -286,7 +286,7 @@ pub(super) fn begin(folder: &Path, burst: usize, first: u64, last: u64) {
     END.store(end, Release);
 }
 
-pub(super) fn close_after(presented: u64) {
+pub(crate) fn close_after(presented: u64) {
     let end = END.load(Acquire);
     if end == 0 || presented < end {
         return;

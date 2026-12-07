@@ -1,28 +1,29 @@
 use super::*;
 
+#[derive(Clone, Copy)]
 pub(crate) struct ThirdRegionSample {
-    bounds: [u32; 4],
-    source: [u32; 2],
-    presents: [u64; 2],
+    pub(crate) bounds: [u32; 4],
+    pub(crate) source: [u32; 2],
+    pub(crate) presents: [u64; 2],
 }
 
 pub(crate) struct ThirdDrawSample {
-    prefix: ThirdDrawPrefix,
-    serials: [u64; 2],
-    targets: [Arc<HostTexture>; 2],
-    resource_formats: [i32; 2],
-    view_formats: [i32; 2],
-    region: Option<ThirdRegionSample>,
-    arguments: ThirdDrawArguments,
-    before: [Readback; 2],
-    before_order: u64,
-    after: Option<[Readback; 2]>,
-    native_order: u64,
-    after_order: u64,
-    depth_always: bool,
-    argument_readback: Option<Result<(ID3D12Resource, u64), &'static str>>,
-    draw_order: Option<u64>,
-    submission: Option<(Submission, [u64; 3])>,
+    pub(crate) prefix: ThirdDrawPrefix,
+    pub(crate) serials: [u64; 2],
+    pub(crate) targets: [Arc<HostTexture>; 2],
+    pub(crate) resource_formats: [i32; 2],
+    pub(crate) view_formats: [i32; 2],
+    pub(crate) region: Option<ThirdRegionSample>,
+    pub(crate) arguments: ThirdDrawArguments,
+    pub(crate) before: [Readback; 2],
+    pub(crate) before_order: u64,
+    pub(crate) after: Option<[Readback; 2]>,
+    pub(crate) native_order: u64,
+    pub(crate) after_order: u64,
+    pub(crate) depth_always: bool,
+    pub(crate) argument_readback: Option<Result<(ID3D12Resource, u64), &'static str>>,
+    pub(crate) draw_order: Option<u64>,
+    pub(crate) submission: Option<(Submission, [u64; 3])>,
 }
 
 pub(crate) fn copy_rtv_pair(list: &HostList, targets: &[Arc<HostTexture>; 2], region: Option<ThirdRegionSample>) -> Option<[Readback; 2]> {
@@ -33,7 +34,7 @@ pub(crate) fn copy_rtv_pair(list: &HostList, targets: &[Arc<HostTexture>; 2], re
     unsafe { crate::barstat::rb(&list.list, &textures.map(|t| crate::host::transition(t, rtv, copy))) };
     let [rt0, rt1] = textures.map(|texture| {
         if let Some(region) = region {
-            let (buffer, footprint) = super::read_back_rgba8_region(&list.list, texture, region.bounds)?;
+            let (buffer, footprint) = super::super::read_back_rgba8_region(&list.list, texture, region.bounds)?;
             list.keep(&buffer);
             Some(Readback { buffer, footprint, bytes_per_pixel: 4 })
         } else {
@@ -238,28 +239,28 @@ impl ThirdDrawSample {
 }
 
 pub(crate) struct GBufferSample {
-    targets: GBufferTargets,
-    burst: usize,
-    capture_order: u64,
-    near_present: u64,
-    submission: Option<Submission>,
-    readback: Readback,
+    pub(crate) targets: GBufferTargets,
+    pub(crate) burst: usize,
+    pub(crate) capture_order: u64,
+    pub(crate) near_present: u64,
+    pub(crate) submission: Option<Submission>,
+    pub(crate) readback: Readback,
 }
 
 pub(crate) struct DepthProbe {
-    texture: Arc<HostTexture>,
-    targets: GBufferTargets,
-    burst: usize,
+    pub(crate) texture: Arc<HostTexture>,
+    pub(crate) targets: GBufferTargets,
+    pub(crate) burst: usize,
 }
 
 pub(crate) struct DepthSample {
-    probe: DepthProbe,
-    readback: Readback,
-    source_format: i32,
-    row_bytes: u64,
-    capture_order: u64,
-    near_present: u64,
-    submission: Option<Submission>,
+    pub(crate) probe: DepthProbe,
+    pub(crate) readback: Readback,
+    pub(crate) source_format: i32,
+    pub(crate) row_bytes: u64,
+    pub(crate) capture_order: u64,
+    pub(crate) near_present: u64,
+    pub(crate) submission: Option<Submission>,
 }
 
 impl DepthSample {
@@ -277,9 +278,9 @@ pub(crate) enum ResolveUav {
 }
 
 pub(crate) struct ResolveScope {
-    consumer: &'static ResolveConsumer,
-    burst: usize,
-    uav: ResolveUav,
+    pub(crate) consumer: &'static ResolveConsumer,
+    pub(crate) burst: usize,
+    pub(crate) uav: ResolveUav,
 }
 
 thread_local! {
@@ -287,8 +288,8 @@ thread_local! {
 }
 
 pub(crate) struct ResolveBindings {
-    previous: Option<ResolveScope>,
-    active: bool,
+    pub(crate) previous: Option<ResolveScope>,
+    pub(crate) active: bool,
 }
 
 impl Drop for ResolveBindings {
@@ -344,14 +345,14 @@ pub(crate) fn resolve_uav(resource: This) {
 }
 
 pub(crate) struct PreResolveSample {
-    consumer: &'static ResolveConsumer,
-    targets: GBufferTargets,
-    burst: usize,
-    capture_order: u64,
-    near_present: u64,
-    submission: Option<Submission>,
-    draw_orders: Option<[u64; 3]>,
-    readback: Readback,
+    pub(crate) consumer: &'static ResolveConsumer,
+    pub(crate) targets: GBufferTargets,
+    pub(crate) burst: usize,
+    pub(crate) capture_order: u64,
+    pub(crate) near_present: u64,
+    pub(crate) submission: Option<Submission>,
+    pub(crate) draw_orders: Option<[u64; 3]>,
+    pub(crate) readback: Readback,
 }
 
 impl PreResolveSample {
@@ -476,13 +477,13 @@ pub(crate) fn copy_gbuffer_depth(list: &HostList, probe: DepthProbe) {
 }
 
 pub(crate) struct DepthFootprint {
-    placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    row_bytes: u64,
-    source_format: i32,
+    pub(crate) placed: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    pub(crate) row_bytes: u64,
+    pub(crate) source_format: i32,
 }
 
 impl DepthFootprint {
-    fn new(texture: &ID3D12Resource) -> Option<Self> {
+    pub(crate) fn new(texture: &ID3D12Resource) -> Option<Self> {
         // SAFETY: a live texture.
         let desc = unsafe { texture.GetDesc() };
         if !matches!(desc.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
@@ -513,7 +514,7 @@ impl DepthFootprint {
         Some(Self { placed, row_bytes, source_format: desc.Format.0 })
     }
 
-    fn copy(&self, list: &HostList, texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Option<Readback> {
+    pub(crate) fn copy(&self, list: &HostList, texture: &ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Option<Readback> {
         let footprint = self.placed.Footprint;
         let depth_barrier = |before, after| {
             let mut barrier = crate::host::transition(texture, before, after);

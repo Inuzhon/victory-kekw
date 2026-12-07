@@ -1,11 +1,12 @@
 use super::*;
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct BoundCbv {
-    stage: &'static str,
-    root: u8,
-    offset_dwords: u32,
-    src: u64,
-    len: u32,
+    pub(crate) stage: &'static str,
+    pub(crate) root: u8,
+    pub(crate) offset_dwords: u32,
+    pub(crate) src: u64,
+    pub(crate) len: u32,
 }
 
 pub(crate) struct SkinBank {
@@ -21,14 +22,14 @@ pub(crate) struct SkinBank {
 }
 
 pub(crate) struct CbvSample {
-    burst: usize,
-    draw_order: u64,
-    near_present: u64,
-    rt1_serial: u64,
-    bindings: Vec<BoundCbv>,
-    skin_banks: Vec<SkinBank>,
-    early_rt0_serial: Option<u64>,
-    native_mesh_indirect: bool,
+    pub(crate) burst: usize,
+    pub(crate) draw_order: u64,
+    pub(crate) near_present: u64,
+    pub(crate) rt1_serial: u64,
+    pub(crate) bindings: Vec<BoundCbv>,
+    pub(crate) skin_banks: Vec<SkinBank>,
+    pub(crate) early_rt0_serial: Option<u64>,
+    pub(crate) native_mesh_indirect: bool,
 }
 
 pub(crate) struct SelectedCbvSlot {
@@ -142,7 +143,7 @@ impl CbvSample {
         self.native_mesh_indirect = true;
     }
 
-    fn matches_early_rtv(&self, burst: usize, near_present: u64, [rt0, rt1]: [u64; 2]) -> bool {
+    pub(crate) fn matches_early_rtv(&self, burst: usize, near_present: u64, [rt0, rt1]: [u64; 2]) -> bool {
         self.burst == burst && self.near_present == near_present
             && self.early_rt0_serial == Some(rt0) && self.rt1_serial == rt1
     }
@@ -255,12 +256,12 @@ impl CbvSample {
 }
 
 pub(crate) struct EarlyRt1Mark {
-    burst: usize,
-    near_present: u64,
-    rt0_serial: u64,
+    pub(crate) burst: usize,
+    pub(crate) near_present: u64,
+    pub(crate) rt0_serial: u64,
     pub(crate) rt1_serial: u64,
-    draw_orders: [u64; 3],
-    all_native: bool,
+    pub(crate) draw_orders: [u64; 3],
+    pub(crate) all_native: bool,
 }
 
 pub(crate) fn early_rt1_mark(samples: &[CbvSample]) -> Option<EarlyRt1Mark> {
@@ -328,11 +329,11 @@ pub(crate) fn copy_early_rt1_at_close(list: &HostList) {
 }
 
 pub(crate) struct ThirdDrawPrefix {
-    burst: usize,
-    near_present: u64,
-    ordinal: usize,
-    previous_serials: Option<[u64; 2]>,
-    previous_orders: [u64; 2],
+    pub(crate) burst: usize,
+    pub(crate) near_present: u64,
+    pub(crate) ordinal: usize,
+    pub(crate) previous_serials: Option<[u64; 2]>,
+    pub(crate) previous_orders: [u64; 2],
 }
 
 pub(crate) fn third_draw_prefix(samples: &[CbvSample], ordinal: usize) -> Option<ThirdDrawPrefix> {
@@ -367,7 +368,7 @@ pub(crate) fn third_draw_prefix(samples: &[CbvSample], ordinal: usize) -> Option
 }
 
 impl ThirdDrawPrefix {
-    fn matches_mark(&self, mark: &EarlyRt1Mark, serials: [u64; 2], draw_order: u64) -> bool {
+    pub(crate) fn matches_mark(&self, mark: &EarlyRt1Mark, serials: [u64; 2], draw_order: u64) -> bool {
         let preceding = self.ordinal - 1;
         mark.draw_orders[preceding] == draw_order
             && mark.draw_orders[..preceding] == self.previous_orders[..preceding]
@@ -391,5 +392,3 @@ pub(crate) struct ThirdDrawArguments {
     pub(crate) clamped: bool,
     pub(crate) view_heap_id: u64,
 }
-
-#[derive(Clone, Copy)]
