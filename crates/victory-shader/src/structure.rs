@@ -26,7 +26,7 @@ use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 mod bools;
 mod lanes;
 
-pub(crate) use bools::*;
+pub use bools::*;
 
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
