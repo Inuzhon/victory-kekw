@@ -726,7 +726,8 @@ use super::*;
 ## Состояние на 2026-12-07 (вечер)
 
 Тесты вынесены полностью (схема A) и интеграционные тесты B добавлены; P0, P1 и
-P2 разбиты. `cargo xtask layout --check` зелёный и включён в CI (job `check`,
+P2 разбиты. `cargo xtask layout`: **1 481 файл, 175 ≥600 строк, 0 >800** (два
+allowlisted). `cargo xtask layout --check` зелёный и включён в CI (job `check`,
 шаг `Source layout`).
 
 Правило: production-файл не длиннее 800 строк. Два файла освобождены от
