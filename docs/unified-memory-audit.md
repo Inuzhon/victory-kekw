@@ -68,7 +68,7 @@ compared with standing, draws that are dropped, ray tracing that is off, and
 no measurement behind them in this repository, upstream, or any fork read
 for this audit. The nearest evidence points the other way for the first of
 them: on a 12 GB card the copies that must stay in system memory cost the
-card tens of milliseconds a pass (`shadow.rs:180-187`).
+card tens of milliseconds a pass (`crates/victory-gpu/src/shadow/types.rs:227`).
 
 ## 1. Method and limits
 
@@ -106,8 +106,8 @@ of upstream and not of this tree.
 
 **"`Host::execute` waits with `WaitForSingleObject(INFINITE)` after every
 submission."** Not on the path a player runs. `late_stage()`
-(`host.rs:2916-2931`) is 3 whenever the relay is on, and the relay is on
-unless the build is a test (`shadow.rs:989`). At stage 3 a submission is
+(`crates/victory-gpu/src/host/planes.rs:116-131`) is 3 whenever the relay is on, and the relay is on
+unless the build is a test (`crates/victory-gpu/src/shadow/card/windows.rs:387`). At stage 3 a submission is
 sent and joins a line of flights; a thread of its own lands each flight
 when the card has run it; the present's copy flies too
 (`host.rs:2864-3044`). The waits that still stop the submitting thread are
@@ -117,7 +117,7 @@ any more. The submit thread stands idle for 0.3-3 ms a frame indoors"
 (3703, Ym1r1710).
 
 `docs/findings.md:174` still says `VICTORY_LATE_WAIT` is off by default, and
-so do the comments at `host.rs:2974` and `shadow.rs:968`. They are stale
+so do the comments at `crates/victory-gpu/src/host/planes.rs:174` and `shadow.rs:968`. They are stale
 (section 9).
 
 **"Dirty-mark atomics are injected into shaders."** Upstream marks pages in
@@ -127,7 +127,7 @@ only mention is a comment that names the idea as not built
 (`shadow.rs:3553`). Here a range is declared when a draw binds a writable
 view (`Shadow::gpu_writes`, `shadow.rs:3556`), and a compute pass of the
 layer's own hashes each 64 KiB piece of the card's copy and flags the
-pieces whose hash changed (`CARD_COMPARE`, `host.rs:2544-2623`). So there
+pieces whose hash changed (`CARD_COMPARE`, `crates/victory-gpu/src/host/types/card.rs:35`). So there
 is nothing to delete, and no "30 to 50 % faster shaders" to collect.
 `findings.md:74-78` measured the shader-side levers that do exist at
 "nothing to 0.1 ms each".
@@ -137,10 +137,10 @@ section 7; none of it is write tracking.
 
 **"Most shadow buffers still live in system memory."** Partly. Every title
 buffer's copy starts in system memory (`shared_buffer`: a custom heap,
-write-back pages, pool L0, `host.rs:11083-11121`), and gets a second side
-in the card's memory when there is room (`card_for`, `shadow.rs:386-474`).
+write-back pages, pool L0, `crates/victory-gpu/src/host/submit/views.rs:76-114`), and gets a second side
+in the card's memory when there is room (`card_for`, `crates/victory-gpu/src/shadow/card/limits.rs:125-205`).
 `VICTORY_CARD_BUFFERS` is on by default and both launchers lower the floor
-to 64 KiB, "every title buffer" (`shadow.rs:242`). What stays in system
+to 64 KiB, "every title buffer" (`crates/victory-gpu/src/shadow.rs:197`). What stays in system
 memory is what does not fit the card's share (3.2), and the 4 MiB windows
 over title memory that is no buffer.
 
@@ -161,25 +161,25 @@ frame: **noticing** what the title wrote, **noticing** what shaders wrote,
 **moving** both, and **waiting** until an order is safe.
 
 *Noticing title writes.* Memory reserved by `XMemVirtualAlloc` is write
-watched (`xmem.rs:140-142`); one grouped `GetWriteWatch` per submission
-asks for the written pages (`watch.rs:318-370`), at "30-70 microseconds
+watched (`crates/victory-hle/src/modules/xmem/types.rs:303-306`); one grouped `GetWriteWatch` per submission
+asks for the written pages (`crates/victory-gpu/src/watch/journal.rs:113`), at "30-70 microseconds
 whatever the range" plus "some 1.4 microseconds each, and the title writes
 7,000 a frame" (`watch.rs:316`, `402-403`). Views of the title's physical
 pages cannot be watched; there each 64 KiB block a copy took is left
 read-only and the first write faults into `on_write` (`watch.rs:3166`),
 which opens every view of that page (`cover`, `open`, `watch.rs:2273`,
 `2455`). "321 to 1,017 blocks made read-only and 323 to 331 guard faults a
-frame" (`watch.rs:1740`).
+frame" (`crates/victory-gpu/src/watch/writes.rs:138`).
 
 *Noticing shader writes.* For a copy with a card side: the hash pass above,
 one group of 64 threads a piece. For a copy in system memory only: a
 snapshot of the whole copy before the submission and a compare after it
-(`shadow.rs:3659`, `find_all`, `shadow.rs:1989`).
+(`shadow.rs:3659`, `find_all`, `crates/victory-gpu/src/shadow/relay_tests.rs:41`).
 
 *Moving.* Up: changed runs are copied from title memory to the copy's CPU
 side, then again into memory of the submission's own (`host/send.rs:16-20`),
 from which the card copies. Down: flagged pieces are fetched with
-`CopyBufferRegion` on the copy queue (`relay_card_back`, `host.rs:5247`)
+`CopyBufferRegion` on the copy queue (`relay_card_back`, `crates/victory-gpu/src/host/late/line.rs:48`)
 and merged three ways, card now against card before against title
 (`safecopy::merge`, `safecopy.rs:238`), on up to four landing threads.
 
@@ -216,7 +216,7 @@ dispatches are declared to write across 174 MB
 | In place (`VICTORY_INPLACE`, off) | None: title memory opened as a heap | System memory, across the bus | Title memory itself | Nothing to move |
 
 The card's share for buffers is set from the DXGI budget
-(`default_card_limits_mb`, `shadow.rs:193-207`): up to 12 GiB, copies of
+(`default_card_limits_mb`, `crates/victory-gpu/src/shadow/card/limits.rs:23`): up to 12 GiB, copies of
 16 MiB and more within 18 % of the budget (512 to 2,048 MiB); 12 to 20 GiB,
 from 4 MiB within 2,048 MiB; 20 GiB and more, from 1 MiB within a quarter
 of the budget. The launchers' 64 KiB floor overrides the size floor, not
@@ -228,12 +228,12 @@ Three properties of this table matter for everything after it.
   side, and the card. On an RTX 4070 SUPER at one setting that was "592 MB
   of copies on the card and 5.7 GB in the PC's memory" (`shadow.rs:183`).
 - **A refusal is for good**: "a copy turned down is not asked for again"
-  (`shadow.rs:291`). A buffer that met a full card at its first use stays on
+  (`crates/victory-gpu/src/shadow/types.rs:15`). A buffer that met a full card at its first use stays on
   the bus for the rest of the session, whatever is freed later.
 - **Reads across the bus are the cost that scales with the card.** The same
   comment: with too small a share the 4070 SUPER's passes took "42, 32, 27,
   22, 19 and 19 ms ... 3 fps"; with a larger one "0.19, 0.25 and 0.41 ms
-  ... 21-25 fps" (`shadow.rs:180-187`).
+  ... 21-25 fps" (`crates/victory-gpu/src/shadow/types.rs:227`).
 
 ### 3.3 What the wider project has measured
 
@@ -333,10 +333,10 @@ title refreshes one 174 MB view about 20 times a frame.
 | Route | Removes | Costs | Evidence | Fits |
 |---|---|---|---|---|
 | A. Title memory opened in place | Copies, snapshots, compares, landing for that memory | Every shader access crosses the bus; pages locked; the title cannot free or protect them (error 87); section pool is `SEC_RESERVE` and refused | 43.7 ms against 29 to 39 (3102) | Hosts with one pool; memory that would stay in system memory anyway |
-| B. An image in video memory, kept coherent | The bus on the card's side | Two or three copies; the bridge itself stays | The base of this tree; 3102; `shadow.rs:180-187` | Discrete NVIDIA cards with room |
+| B. An image in video memory, kept coherent | The bus on the card's side | Two or three copies; the bridge itself stays | The base of this tree; 3102; `crates/victory-gpu/src/shadow/types.rs:227` | Discrete NVIDIA cards with room |
 | C. One side, in card memory the CPU maps (`GPU_UPLOAD`) | The system-memory side and the send | CPU reads of it cross the bus a few bytes at a time; needs a resizable BAR and driver support | Written here (`VICTORY_WC_BAR`, `VICTORY_WINDOWS_BAR_MB`), both off, no result recorded | What the CPU writes and does not read |
 | D. One 4 GiB tiled buffer per window, tiles given as the title commits | Per-buffer copies and their bookkeeping | Tiled buffers cannot be mapped; uploads through a staging ring; aliasing needs tile sharing | Another layer's design, menus only on this title (407, itsRevela) | A rewrite, not a step |
-| E. Never bring back, or bring back on touch | Fetch, merge, their threads | Stale reads where the guess is wrong; faults where it is right | 3118 (null), 2583 (counts), `shadow.rs:2507` (near-black cutscenes) | By class first, by fault where measured |
+| E. Never bring back, or bring back on touch | Fetch, merge, their threads | Stale reads where the guess is wrong; faults where it is right | 3118 (null), 2583 (counts), `crates/victory-gpu/src/shadow/wide.rs:33` (near-black cutscenes) | By class first, by fault where measured |
 
 No single route wins. A is right for hosts with one pool and wrong for the
 cards this fork is for. D discards what this tree has made work. The
@@ -349,7 +349,7 @@ and A only for what cannot leave system memory**, with the choice made per
 
 The fault handler is the place: `on_write` already takes read faults for
 views kept in the books alone (`watch.rs:3185-3195`) and for memory that
-came back (`watch.rs:2830`). A branch for owed blocks belongs right after
+came back (`crates/victory-gpu/src/watch/guards/bits.rs:251`). A branch for owed blocks belongs right after
 the soft-view branch and before the exit for the layer's own copies
 (`watch.rs:3195-3200`). What a design has to answer, each from the code:
 
@@ -360,27 +360,27 @@ the soft-view branch and before the exit for the layer's own copies
    (`host.rs:9572`, `9525`, `9377`) needs the owed check first.
 2. **The kernel does not fault either.** Its accesses to a no-access page
    fail with an error. Writes are hooked today (`kernel_writing`,
-   `watch.rs:2551`; `ReadFile`, `fread`, DirectStorage in
-   `files.rs:538,573` and `dstorage.rs:1606-1637`). Reads are not hooked at
+   `crates/victory-gpu/src/watch/guards/placeholders.rs:24`; `ReadFile`, `fread`, DirectStorage in
+   `crates/victory-hle/src/modules/files/paths.rs:394,573` and `crates/victory-hle/src/modules/dstorage/scheduler.rs:235-266`). Reads are not hooked at
    all, because a read-only guard never needed it: `WriteFile` or a socket
    send from an owed page would fail. The soft-views work lists the calls
    and admits the gap: "Not covered: another call of the host's that the
    title makes itself with such memory as an argument" (`xmem.rs:2281`).
 3. **One page, many addresses.** Every view of the page must be sealed
    (`inplace::pages_of`, `inplace.rs:414`), new views hooked
-   (`views_mapped`, `watch.rs:2667`), and a remap "resets their protection"
+   (`views_mapped`, `crates/victory-gpu/src/watch/guards/placeholders.rs:135`), and a remap "resets their protection"
    (`watch.rs:13`). A page shown in more than 64 places is not guarded
-   together today (`MANY_VIEWS`, `watch.rs:2253`); such a page has no safe
+   together today (`MANY_VIEWS`, `crates/victory-gpu/src/watch/guards/open.rs:13`); such a page has no safe
    lazy form and must land eagerly.
 4. **Private memory has no second view.** Landing into a view goes through
    a view of the layer's own, beside the guards, with no protection change
-   (`VICTORY_LAND_BESIDE`, `land.rs:60`). Write-watched private memory has
+   (`VICTORY_LAND_BESIDE`, `crates/victory-gpu/src/land/policy.rs:20`). Write-watched private memory has
    no such second view (`inplace::beside` is for views,
-   `inplace.rs:580`), so a lazy landing there would open the page while
+   `crates/victory-gpu/src/inplace/section.rs:411`), so a lazy landing there would open the page while
    other title threads read it half landed. *Inferred:* keep it eager.
 5. **Protection changes are the known expensive thing.** "5,000 changes of
    protection a frame ... the frame went from 105 to 140 ms"
-   (`land.rs:472-479`). Sealing 1,500 pieces a frame one by one would
+   (`crates/victory-gpu/src/land.rs:370-377`). Sealing 1,500 pieces a frame one by one would
    repeat that. Runs must be sealed in one call, and a block must stay
    sealed across frames to pay.
 6. **The merge needs a memory.** The compare stores the new hash, so a
@@ -392,7 +392,7 @@ the soft-view branch and before the exit for the layer's own copies
    means a fetch and a fence wait on a title thread, possibly for a flight
    that has not run.
 8. **Mixed blocks thrash.** The title's own command memory shares the
-   174 MB heap that shaders write (`shadow.rs:3713`). A block both sides
+   174 MB heap that shaders write (`crates/victory-gpu/src/shadow/wide_tests.rs:213`). A block both sides
    write every frame would seal and fault every frame.
 
 Point 8 and the count in 3.3 say the same: block-granular laziness helps
@@ -407,7 +407,7 @@ each names how it is checked without the title.
 **U0. Measure three things.** Nothing below should be built before them.
 
 - *A read watch.* After a landing, sample landed blocks to no-access
-  (`Notes::flush`, `land.rs:537`, is where they are known); in `on_write`,
+  (`Notes::flush`, `crates/victory-gpu/src/land.rs:435`, is where they are known); in `on_write`,
   reopen and count by code address through the fault book, the title's
   code apart from the layer's. This is the 2583 count for this tree, per
   copy and per frame. `VICTORY_READ_WATCH` is named in `texback.rs:7` as if
@@ -416,12 +416,12 @@ each names how it is checked without the title.
   and `land/tests.rs:259`.
 - *The refusal lines.* When a step is not done on the card the log already
   says why ("; not done on the card: {why}", `host.rs:3468-3477`;
-  `card_steps.rs:1028`). `findings.md` reports the blocked fill and not the
+  `crates/victory-gpu/src/host/card_steps.rs:47`). `findings.md` reports the blocked fill and not the
   reason. One run's log settles which gap to close first.
 - *The bus.* A bench that reads and writes one buffer from a compute pass
   in each placement (system memory, card, card memory the CPU maps) and
   prints GB/s and whether `GPUUploadHeapSupported` is set
-  (`host.rs:11155`). It is the number that sizes U3 and U4 on each card.
+  (`crates/victory-gpu/src/host/submit/views.rs:148`). It is the number that sizes U3 and U4 on each card.
   **Done:** `host/bus.rs`, an ignored test; its first result is the table
   in 3.3.
 
@@ -432,25 +432,25 @@ flights in their order, instead of on the CPU after a wait
 
 - "a fill of memory the card cannot be given the bytes of": root constant
   buffers that are not 256-aligned go through `fill_scratch`
-  (`host.rs:7774-7791`, `draw.rs:1139`);
+  (`host.rs:7774-7791`, `crates/victory-gpu/src/draw/heap_range_tests.rs:8`);
 - "a texture reads it";
 - sources more than 4 MiB apart, more than 12,288 steps, pages not mapped,
   two host copies (`card_steps.rs:362-453`, `834-894`).
 
 Close them in the order U0's refusal lines give. Then extend the same idea
-to the other kinds `blocked_by` lists (`host.rs:3496-3565`): texture
+to the other kinds `blocked_by` lists (`crates/victory-gpu/src/host/budgets.rs:82`): texture
 staging, planes, placed copies, and the descriptor reads. Table constants
 at 256-aligned addresses can view the copy directly as root views already
-do (`draw.rs:1130`); today they always fill (`draw.rs:4735-4746`).
-Risk: stale constants (`card_steps.rs:184-190`). Check: `plan` unit tests
-(`card_steps.rs:1065`), and the ignored
+do (`crates/victory-gpu/src/draw/heap_range_tests.rs:51`); today they always fill (`crates/victory-gpu/src/draw/textures/heap.rs:336-347`).
+Risk: stale constants (`crates/victory-gpu/src/host/card_steps/plan.rs:172-183`). Check: `plan` unit tests
+(`crates/victory-gpu/src/host/card_steps/fills.rs:274`), and the ignored
 `a_copy_behind_a_flight_reads_what_the_flight_wrote`.
 
 **U2. Ownership by class, then by fault.** `VICTORY_WC_NO_BACK` is a class
 rule: what shaders write into write-combined memory stays on the card. It
 ships with a 1 MiB floor because without one "the 4070 SUPER's cutscenes
 went near black ... small results the title reads back, such as exposure,
-came back stale" (`shadow.rs:2507-2509`). U0's read watch turns that guess
+came back stale" (`crates/victory-gpu/src/shadow/wide.rs:33`). U0's read watch turns that guess
 into a table: per copy, how many landed blocks the title read.
 
 - Copies with no title read in the sample: never land. Keep the rule's
@@ -471,11 +471,11 @@ Risk: high for the third class (3.5); low for the first two. Check:
 **U3. One side for what the CPU only writes.** `VICTORY_WC_BAR=1` gives a
 write-combined buffer one copy in card memory the CPU maps: "no CPU's
 side, no send of what changed ... no hashes and no compare"
-(`shadow.rs:2521-2543`). `VICTORY_WINDOWS_BAR_MB` does the same for
-windows, of which "Shaders write none" (`shadow.rs:482`, `551`). Together
+(`crates/victory-gpu/src/shadow/wide/threads.rs:10`). `VICTORY_WINDOWS_BAR_MB` does the same for
+windows, of which "Shaders write none" (`crates/victory-gpu/src/shadow/card/limits.rs:213`, `551`). Together
 they remove the system-memory side of the 2.2 and 3.2 GB write-combined
 regions (`shadow.rs:2486`) and of 3.3 GB of windows of which 1.6 GB was
-ever asked for (`shadow.rs:5654`). Both are written and off, with no result
+ever asked for (`crates/victory-gpu/src/shadow/lifecycle.rs:195`). Both are written and off, with no result
 recorded. Needs a resizable BAR; competes with textures for the card. A
 fork enables the equivalent by default on NVIDIA and not on AMD (3102).
 Check: the ignored on-card tests; U0's bench says whether the host has the
@@ -485,26 +485,26 @@ heap type.
 and move a copy that many passes read from system memory to the card
 (`card_room_for`, `lookup`). A finer grid for windows and tails
 (`VICTORY_WINDOW_KB`, `VICTORY_WINDOW_TAILS`, `shadow.rs:5672`, `5702`):
-"782 windows ... 3,236 MB, 1,988 MB were ever copied" (`shadow.rs:5690`).
+"782 windows ... 3,236 MB, 1,988 MB were ever copied" (`crates/victory-gpu/src/shadow/lifecycle.rs:231`).
 Risk: contention with textures on a full card. Check: tests at
 `shadow.rs:6080-6207`.
 
 **U5. In place where it cannot lose.** Windows that stay in system memory
 today gain nothing from a copy; opened in place they lose the copy and its
 commit and read at the same speed (`VICTORY_INPLACE=1`, `loose`,
-`shadow.rs:5896`). Before that: the title's `VirtualFree` reaches
+`crates/victory-gpu/src/shadow/lifecycle.rs:437`). Before that: the title's `VirtualFree` reaches
 `title_memory_freed` (`xmem.rs:2798`, `watch.rs:2962`), which does not tell
 `inplace` that the memory is going; only remaps do (`watch.rs:3023`). With
 a heap open on it the free fails with error 87 (`inplace.rs:33-36`). And
 in place on a host with one pool (3102's default there; 2584 proposes the
 Radeon 680M) wants a host check that this tree does not make: nothing reads
-`D3D12_FEATURE_ARCHITECTURE`. Check: the WARP tests at `inplace.rs:1445`,
+`D3D12_FEATURE_ARCHITECTURE`. Check: the WARP tests at `crates/victory-gpu/src/inplace/report.rs:49`,
 `1469`; the census.
 
 **U6. Finer hashes.** 98 MB fetched for 16 MB put. A piece of 64 KiB with
 4 KiB sub-hashes would fetch what changed. It costs card time in a pass
 whose time is "the time of one piece however few its pieces are"
-(`host.rs:2659`), so it wants `victory replay --skip-hash-passes` as the
+(`crates/victory-gpu/src/host/types/counters.rs:34`), so it wants `victory replay --skip-hash-passes` as the
 judge. While there: both launchers set `VICTORY_RELAY_COPY=1`, and
 `host/torn.rs:9-13` describes a piece fetched on the copy queue keeping
 "the bytes from in between"; `VICTORY_FETCH_CHECK` is off. Either the
@@ -531,14 +531,14 @@ card steps 2, thin lists):
 
 | Wait | For | Trigger |
 |---|---|---|
-| A step reads title memory flights may write | The flights that declared it | Card steps refused the step (`host.rs:6179-6188`) |
-| A title copy done by code of ours | Everything in the air | `Step::Run` (`host.rs:3550`, `6190`) |
+| A step reads title memory flights may write | The flights that declared it | Card steps refused the step (`crates/victory-gpu/src/host/late/blocked.rs:85`) |
+| A title copy done by code of ours | Everything in the air | `Step::Run` (`crates/victory-gpu/src/host/pools.rs:146`, `6190`) |
 | A refresh under flights' writes | Declaring flights, three tries, then everything | Memory not watched, or more than 4,096 runs (`host.rs:6098-6113`, `3614`) |
 | 256 host lists in the air | Until fewer | `VICTORY_LATE_WAIT_LISTS` (`host.rs:5867`) |
-| The sweep of idle objects | Everything, every 1.5 s | `host.rs:6243` |
+| The sweep of idle objects | Everything, every 1.5 s | `crates/victory-gpu/src/host/late/stale.rs:50` |
 | A wait for a memory value | Everything | `settle_now(WHY_VALUE)` (`host.rs:3731-3736`) |
-| The heaps' records | One thread's round, 2.7 to 5.8 ms a frame | `host.rs:6395`, `heap_marks.rs:8` |
-| Dynamic descriptor slots run out | Everything | `draw.rs:2243`, `2317`, `4652` |
+| The heaps' records | One thread's round, 2.7 to 5.8 ms a frame | `crates/victory-gpu/src/host/late/split.rs:18`, `heap_marks.rs:8` |
+| Dynamic descriptor slots run out | Everything | `crates/victory-gpu/src/draw/setup.rs:192`, `2317`, `4652` |
 
 Flights run in order on one queue. Waiting for an early flight of the
 newest frame is, in effect, waiting for the card's whole backlog
@@ -547,16 +547,16 @@ newest frame is, in effect, waiting for the card's whole backlog
 ### 4.2 What serialises two frames
 
 - One lock from preparation to send: "One submission at a time from
-  preparation to copy-back" (`host.rs:6131`). `relay_wait` sleeps holding it
-  (`host.rs:3969`).
+  preparation to copy-back" (`crates/victory-gpu/src/host/late/blocked.rs:37`). `relay_wait` sleeps holding it
+  (`crates/victory-gpu/src/host/pools.rs:491`).
 - One thread serves the line of submissions, with a 1 ms poll
   (`queue/behind.rs:314`, `278`).
 - One relay thread and one fetch. It takes everything landable in one
   batch and rebuilds the list of written ranges only after the whole batch
-  (`host.rs:4056-4062`, `5614-5625`), so whoever waits for the first flight
+  (`crates/victory-gpu/src/host/card_work.rs:248`, `5614-5625`), so whoever waits for the first flight
   waits for the batch (*inferred*).
 - `QUEUE_ORDER` held from the taking of dirty ranges until their list is on
-  the queue, and around a fetch (`host.rs:4891-5042`, `5402-5405`).
+  the queue, and around a fetch (`crates/victory-gpu/src/host/late/switches.rs:157`, `5402-5405`).
 - One present ahead: `VICTORY_SUBMIT_FRAMES` is 1
   (`queue/behind.rs:738`).
 
@@ -567,12 +567,12 @@ newest frame is, in effect, waiting for the card's whole backlog
    table holds a copy (`shadow.rs:3340-3346`); if flights hold references
    the stop every 1.5 s is not needed for buffers (*inferred*; textures'
    and resources' sweeps were not audited for it). Check: `refresh_tests`
-   (`host.rs:11589`).
+   (`crates/victory-gpu/src/host/lists/lifecycle.rs:425`).
 3. **Value waits for declaring flights only**, as reads do. Low risk.
    Check: a unit test on `late_met_known`; the lane tests
    (`queue/behind.rs:970`).
 4. **Land in smaller batches when someone waits** (`relay_worker`,
-   `host.rs:4056`). Trades fetch round trips for latency. Check: `landable`
+   `crates/victory-gpu/src/host/card_work.rs:248`). Trades fetch round trips for latency. Check: `landable`
    tests.
 5. **Summaries per list, made when the list closes.** Every submission
    walks all its steps five or six times (`blocked_by`, `copy_spans`,
@@ -586,18 +586,18 @@ newest frame is, in effect, waiting for the card's whole backlog
    heap round, `ExecuteCommandLists`, the noting of the flight and the
    reset of landed lists go to a second thread, while the first begins the
    next submission. `findings.md` names this as what is next. It is blocked
-   by `PREPARED`, `CARD_WORK` and the lock (`shadow.rs:992`, `host.rs:2526`)
+   by `PREPARED`, `CARD_WORK` and the lock (`crates/victory-gpu/src/shadow/card/windows.rs:390`, `host.rs:2526`)
    and is the highest risk in this audit. It should follow items 1 to 5,
    which shrink what has to be split.
 7. **Fewer fork-joins.** Refreshes, fills, textures and snapshots each wake
    the wide pool; "2 to 4 ms a frame of 'woken, not running yet'"
-   (`shadow.rs:1672`). The launcher sets `VICTORY_PASSES_HOT=1`; the relay's
-   merges share the same pool (`shadow.rs:1831`) and could have their own.
+   (`crates/victory-gpu/src/shadow/card_tests.rs:63`). The launcher sets `VICTORY_PASSES_HOT=1`; the relay's
+   merges share the same pool (`crates/victory-gpu/src/shadow/types.rs:56`) and could have their own.
    Check: the ignored `pass_overhead` and `frame_of_refreshes`.
 8. **Per draw, on the list threads:** vertex and index buffer binds, root
    constants and root views are not filtered for repeats
    (`draw.rs:1819-1834`, `2024-2029`, `2119-2126`); each draw hashes its
-   table's records and allocates a vector (`draw.rs:4564-4600`). With two
+   table's records and allocates a vector (`crates/victory-gpu/src/draw/textures/heap.rs:165-201`). With two
    thirds of outdoor translation in descriptor tables, this is the list
    threads' first lever.
 
@@ -629,7 +629,7 @@ was not mapped" (`tiles.rs:10-14`).
 `host_texture_as(.., reserved = true)` tries the texture pool first and
 returns a placed texture from a 64 MiB block if the pool gives one
 (`resource.rs:3056-3073`). The reserved branch is below that
-(`resource.rs:3075-3089`) and is not reached. `Tiled::make` then asks
+(`crates/victory-gpu/src/resource/room.rs:395`) and is not reached. `Tiled::make` then asks
 `GetResourceTiling` of a texture that is not reserved, gets no tiles, and
 the caller falls back to "both or neither" (`resource.rs:1743-1752`). The
 pool is on by default (`pool.rs:88-91`) and the launcher sets it.
@@ -663,9 +663,9 @@ is exact against the CPU on the software adapter
 - The PC still asks the watch, reads, hashes and makes "one plain copy"
   (`gpudetile.rs:11-13`).
 - Memory goes up: the raw staging is the layout's size plus mask and
-  tables and is never pooled (`texture.rs:2399`), and a device-local buffer
+  tables and is never pooled (`crates/victory-gpu/src/texture/staging/refresh.rs:142`), and a device-local buffer
   rounded up to a power of two is added (`gpudetile.rs:135-152`).
-- It covers only stagings that start at level 0 (`texture.rs:2381`), so the
+- It covers only stagings that start at level 0 (`crates/victory-gpu/src/texture/staging/refresh.rs:124`), so the
   streamed textures that hold a few levels stay on the CPU, and it is shut
   out of the uploads sent ahead (`texture/ahead.rs:128`).
 
@@ -677,7 +677,7 @@ that start above level 0, and a place in the uploads ahead.
 
 A staging buffer is system memory the size of the texture, kept after the
 upload "so that an unchanged texture is not uploaded again"
-(`texture.rs:601-606`): "2,246 of them, 2.1 GB, at the end of run 24";
+(`crates/victory-gpu/src/texture/upload/alias.rs:73`): "2,246 of them, 2.1 GB, at the end of run 24";
 "run crash-1 held 5.2 GB" of staging blocks (`pool.rs:35-36`). They are let
 go after 2 to 10 s on a PC of 32 GB or less and after 300 s above
 (`host.rs:386-399`). The digest that says "unchanged" already lives apart
@@ -694,11 +694,11 @@ every one through a staging buffer made for it and detiled whole"
 ### 5.4 A full card
 
 Past its line the texture gate holds new copies back and the player sees
-"black faces, the phone's screen empty" (`resource.rs:1999-2000`), "2-3
+"black faces, the phone's screen empty" (`crates/victory-gpu/src/resource/types.rs:654`), "2-3
 minutes of black surfaces" (`draw.rs:3184`). Render targets are "made with
 no room test" (`resource.rs:1903`), and over budget "the system moves the
 card's memory into the PC's, which ended runs 20 and 24"
-(`resource.rs:1862`). There is no `Evict`, no `SetResidencyPriority` and no
+(`crates/victory-gpu/src/resource/textures.rs:224`). There is no `Evict`, no `SetResidencyPriority` and no
 `SetVideoMemoryReservation` anywhere in the crate; `residency.rs` is about
 the PC's memory. Tiles of a reserved texture are never taken back while its
 copy lives (`tiles.rs:41`).
@@ -706,7 +706,7 @@ copy lives (`tiles.rs:41`).
 Other copies a console does not make: a depth target with unordered access
 has a colour twin copied whole, "not the mips and slices written", and
 "every depth target bound for a draw counts as written"
-(`resource.rs:348`, `host.rs:7301`); a view in another format over a texture
+(`resource.rs:348`, `crates/victory-gpu/src/host/relay.rs:330`); a view in another format over a texture
 the card writes gets a second texture and a copy of every level per use
 (`texture.rs:205-239`).
 
@@ -716,7 +716,7 @@ Commit, by pool:
 
 | Pool | Size | Given back |
 |---|---|---|
-| Command allocators | No formula; "never gives back the memory" (`host.rs:1449`); 512 idle lists and 256 preludes pooled; 9 GB on the 64 GB PC | Only with `VICTORY_ALLOCATOR_TRIM=1`, off in code, set by the launchers |
+| Command allocators | No formula; "never gives back the memory" (`crates/victory-gpu/src/host/device.rs:36`); 512 idle lists and 256 preludes pooled; 9 GB on the 64 GB PC | Only with `VICTORY_ALLOCATOR_TRIM=1`, off in code, set by the launchers |
 | Windows over title memory | 4 MiB each; 3.3 GB held where 1.6 GB was asked for | After 2 to 300 s idle |
 | CPU sides of carded copies | The copy's size again | With the copy |
 | Snapshots of uncarded copies | The whole copy; pool to 512 MiB | Pool |
@@ -749,7 +749,7 @@ Candidates, by evidence:
    streaming by that figure believes it is 13 GB over. Reporting the
    title's own memory may change what it streams, for better or worse;
    it needs a run. Check: `transfers_shrink_the_title_budget`
-   (`xmem.rs:2939`).
+   (`crates/victory-hle/src/modules/xmem/commit.rs:54`).
 
 16 GB of RAM is not in reach by any of these. The title's own pages are
 the console's 13.5 GB before the layer adds a byte.
@@ -936,16 +936,16 @@ Line numbers are of `32ecacf`. "Fixed" means on the branch of section 8.
 - `watch.rs:2962`: a free does not release in-place heaps (3.6, U5). The
   tables' half fixed.
 - `texback.rs:7`: names `VICTORY_READ_WATCH`, which does not exist.
-- `findings.md:174`, `host.rs:2974`, `shadow.rs:968`: the relay and the
+- `findings.md:174`, `crates/victory-gpu/src/host/planes.rs:174`, `shadow.rs:968`: the relay and the
   late wait described as off; they are on. The two comments fixed.
-- `shadow.rs:1524` (`VICTORY_WIDE_BACK`), `watch.rs:517`
+- `crates/victory-gpu/src/shadow/card/pages.rs:264` (`VICTORY_WIDE_BACK`), `crates/victory-gpu/src/watch/journal.rs:118`
   (`VICTORY_ASK_ONCE`): "off by default", on in code. Fixed.
-- `shadow.rs:118-121`, `191`: the card's "before" described as bytes and
+- `crates/victory-gpu/src/shadow.rs:131-134`, `191`: the card's "before" described as bytes and
   as "up to 2x"; it is 16 bytes of hash per 64 KiB. Fixed.
 - `findings.md:73`: `VICTORY_SHADER_OPT=127` given for the wide loads; 127
   now also drops two later passes. Unset is 447.
 - `findings.md:96`: `VICTORY_MEMORY_MAP=1` "lists it"; it is on by default
-  in diagnostics builds and `=0` leaves it out (`copystat.rs:553`).
+  in diagnostics builds and `=0` leaves it out (`crates/victory-gpu/src/copystat.rs:282`).
 - `findings.md:148`: a striped mapping lock; no such code is in `crates/`.
 - `README-fxceless.md:68-71` against `104`: levels on demand both has and
   has not run on a card.
@@ -1102,9 +1102,9 @@ enter (`docs/asset-policy.md`), so the branch leaves it.
 
 `cargo clippy --workspace --all-targets --locked -- -D warnings`, the first
 step of CI, did not pass on `32ecacf` itself with the pinned toolchain:
-`shadow.rs:1742` (`manual_is_multiple_of`), `victory-shader`
+`crates/victory-gpu/src/shadow/card_tests.rs:133` (`manual_is_multiple_of`), `victory-shader`
 `emit/mod.rs:2854` (`let_and_return`), `victory-hle` `gameinput.rs:1448`,
-and with all features `descriptor.rs:1234`. The branch puts the four
+and with all features `crates/victory-gpu/src/descriptor.rs:71`. The branch puts the four
 right, each as the lint asks and with no change of what the code does.
 
 Not run: anything through `victory.exe` (blocked, as above), and a second

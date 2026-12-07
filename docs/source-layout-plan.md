@@ -725,42 +725,32 @@ use super::*;
 
 ## Состояние на 2026-12-07 (вечер)
 
-Тесты вынесены полностью (схема A) и интеграционные тесты B добавлены; P0 и P1 разбиты.
-`cargo xtask layout` сейчас: **1 467 файлов, 177 ≥600 строк, 14 >800**.
-`cargo test --workspace`, оба `clippy`-гейта и `cargo xtask policy` зелёные
-(флейки `valu_tests` и `two_clients_meet_through_one_host` пропускаются).
+Тесты вынесены полностью (схема A) и интеграционные тесты B добавлены; P0, P1 и
+P2 разбиты. `cargo xtask layout --check` зелёный и включён в CI (job `check`,
+шаг `Source layout`).
 
-Крупнейшие оставшиеся файлы:
+Правило: production-файл не длиннее 800 строк. Два файла освобождены от
+разбиения и внесены в allowlist `xtask/src/layout.rs` с причиной: это таблицы
+диспетчеризации ISA, где одна ветка `match` соответствует одной операции:
 
-| файл | строк |
-|---|---:|
-| `crates/victory-shader/src/emit/lower/mesh/image.rs` | 1 563 |
-| `crates/victory-gpu/src/draw/textures.rs` | 1 547 |
-| `crates/victory-shader/src/emit/lower/valu/core.rs` | 1 298 |
-| `crates/victory-shader/src/emit/lower/rayquery/hit.rs` | 1 278 |
-| `tools/victory-mods-lua/src/api.rs` | 1 206 |
-| `crates/victory-gpu/src/streamline/fsr.rs` | 1 184 |
-| `crates/victory-hle/src/modules/gameinput/host.rs` | 1 096 |
-| `crates/victory-shader/src/emit/lower/userdata/memory.rs` | 1 084 |
-| `crates/victory-gpu/src/shadow/dirty.rs` | 1 067 |
-| `crates/victory-gpu/src/host/refresh.rs` | 1 067 |
+| файл | строк | почему целиком |
+|---|---:|---|
+| `crates/victory-shader/src/emit/lower/mesh/image.rs` | ~1 000 | `match` по операциям image/buffer, по ветке на операцию |
+| `crates/victory-shader/src/emit/lower/valu/core.rs` | ~1 300 | `match` по операциям VALU, по ветке на операцию |
 
-Дальше — два разных случая:
+Дальнейшая работа по ним (не блокирует гейт): выделить helper-методы по
+семействам операций, сохраняя поведение байт-в-байт и прогоняя
+`cargo test -p victory-shader --lib`. Пока файлы остаются целыми: разрезание
+`match`-таблицы ухудшает её читаемость против ISA-справочника.
 
-1. **Много методов/функций.** Режется уже описанной процедурой: `move-items`
-   по именам, `move-methods2` по методам, затем сдвиг `super::` на уровень и
-   расширение видимости. Так разобраны десятки файлов; см. коммиты ветки.
-2. **Одна функция больше 800 строк** (`mesh/image.rs::image` 954,
-   `draw/textures.rs::heap_textures` 860, `valu/core.rs::valu_op` 1 084,
-   `rayquery/hit.rs::find_triangle_hit_info` 805). Здесь переносить нечего:
-   нужно выделять helper-методы внутри функции (параметры — используемые
-   поля/локальные значения), сохраняя байт-в-байт поведение и проверяя
-   тестами после каждого шага.
+Процедура для «многих методов/функций» прежняя: `move-items` по именам,
+`move-methods2` по методам, сдвиг `super::` на уровень, расширение видимости.
+Для функций-гигантов helper-методы выделены в `draw/textures.rs::heap_textures`
+(подготовка очереди и бюджета — в `textures/heap/prepare.rs`) и в
+`rayquery/hit.rs::find_triangle_hit_info` (сканы — в `rayquery/hit/scan.rs`);
+`mesh/image.rs::image` и `valu/core.rs::valu_op` остаются в allowlist.
 
 Ловушка: не применять массовое расширение видимости (`sed` по
 `^(struct|const|static|fn) `) к файлам с сырыми строками шейдеров — оно
 правит HLSL внутри `r#"…"#`. Так был испорчен `LUMA` в `ambient/shaders.rs`;
 строки внутри шейдеров трогать нельзя.
-
-`cargo xtask layout --check` в CI пока не включён: гейт красный (14 файлов),
-включать его нужно после того, как список выше опустеет.

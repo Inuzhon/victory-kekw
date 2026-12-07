@@ -26,7 +26,7 @@ game executable ─► victory-loader ──► title code runs natively (x86-64
 - **Console objects are not COM objects.** A "pointer" the title holds is a Rust struct whose first field is a `Table<N>` of raw `extern "system"` fn pointers; `QueryInterface` goes through `object::answer` (`crates/victory-gpu/src/object.rs`). Layouts are `repr(C)` with `const _: () = assert!(size_of::<T>() == N)` checks, and fields the title's inlined code reads stay zero on purpose (`List::put`, `List::reserved`: "all zero, so every inline check fails").
 - **The title supplies shader bytes at pipeline creation.** Preparing a host pipeline requests the translation through `shader_cache` and calls `victory_shader::emit::translate` on a miss. Offline `victory shaders` warms translations and `victory warm` builds recorded host pipelines.
 - Shader stages: `Container::parse` → `native_programs` (XDAT/XBCH/FSSM, zlib) → `gfx10::decode` → `ir::build` (SSA) → `structure` (removes EXEC: lane masks become per-lane booleans) → `resource::track` (descriptor → root parameter) → `io::raise` → `emit::lower` → DXIL container + optional `dxil.dll` validation.
-- Present path (`crates/victory-gpu/src/host.rs:10219`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
+- Present path (`crates/victory-gpu/src/host/present.rs:17`): `present_planes` → swap chain (FSR-3 / Streamline proxy / plain) → Series-S two-plane compose → `streamline::present_*` → F3 panel and F1 menu drawn onto the back buffer.
 
 ## Key Directories
 
@@ -57,6 +57,7 @@ cargo build --release --locked -p victory                           # target\rel
 cargo build --locked --profile diag -p victory --features diagnostics   # target\diag\victory.exe
 
 cargo xtask policy            # asset policy over the tree
+cargo xtask layout --check    # 600-line soft target, 800-line hard cap
 cargo xtask policy --staged   # what the pre-commit hook runs
 cargo xtask install-hooks     # git config core.hooksPath .githooks
 ```
@@ -66,6 +67,8 @@ Narrower checks while iterating: `cargo test -p victory-shader --lib`, `cargo te
 Running a title: `victory run <exe> --console series-s|series-x --execute`, or the launchers `scripts\play-nvidia.ps1 -Exe <exe>` and `PLAY_FRAMEGEN.cmd`.
 
 ## Code Conventions & Common Patterns
+
+- **Source layout.** Production files stay at or under 800 lines (600 is the soft target); a module’s internal tests live beside it as `<module>/<name>_tests.rs`, integration tests in `crates/*/tests/`. `cargo xtask layout --check` enforces the cap and runs in CI; the allowlist (generated tables and two ISA dispatch tables) is in `xtask/src/layout.rs`. Do not run `cargo fmt`.
 
 - **Module docs explain *why*, with evidence.** 231 of 238 tracked `.rs` files open with a `//!` essay citing measured runs, dates, hardware, issue numbers and upstream commits (`(VIctory upstream 0b35b7f)`, `(From fxceless/victory-fork c36971b2.)`). Keep that voice; `shortcut:` tags (170 in-tree) mark deliberate simplifications. Spelling leans British in prose (`colour` 186 vs `color` 132 occurrences, the latter mostly in API identifiers like `Target::Color`).
 - **Errors by layer.** Binaries and the pipeline use `anyhow::Result` with `.with_context(|| format!("reading {}", path.display()))`; leaf crates define `thiserror` enums (`PeError`, `PolicyError`, `ShaderError::{NotDxbc, Malformed, Isa, Unsupported}`); HLE and GPU code facing the title return **`HRESULT` `i32`** (`S_OK`, `E_NOTIMPL`) and otherwise `tracing::warn!` and degrade. A fatal GPU loss goes through `host::fail` → `tracing::error!` → `abort()` or the hook given to `on_failure`. Do not `unwrap()` on a title thread; poisoned mutexes are recovered with `.unwrap_or_else(|e| e.into_inner())` (620 uses in `victory-gpu`).

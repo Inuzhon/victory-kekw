@@ -39,6 +39,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # 600-line soft target, 800-line hard cap; the allowlist is in xtask.
+      - name: Source layout
+        run: cargo xtask layout --check
 
   test:
     runs-on: windows-latest

@@ -24,6 +24,13 @@ For a directory map, crate entry points and focused checks, see the
                                          victory-shader ◄─► cache_dir
 ```
 
+Source layout follows one rule: production files stay at or under 800 lines
+(600 is the soft target), a module's internal tests live beside it as
+`<module>/<name>_tests.rs`, and integration tests exercise the public API from
+`crates/*/tests/`. `cargo xtask layout --check` enforces the cap and runs in CI;
+only generated tables and the two ISA dispatch tables in `xtask/src/layout.rs`
+are exempt.
+
 The title supplies shader bytes when it creates a pipeline, wherever it loaded
 them from (executable, archive, memory). When preparing a host pipeline, the
 GPU layer reuses a cached translation or asks the translator for DXIL.
