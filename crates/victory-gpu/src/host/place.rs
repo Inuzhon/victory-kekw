@@ -326,7 +326,7 @@ pub(super) fn forward_on() -> bool {
 /// A fill that takes its bytes from a copy at its place: each by its list's
 /// place in the submission and its own in the list; `at`, where in the copy
 /// the fill's bytes begin.
-pub(super) struct Forward {
+pub(crate) struct Forward {
     pub(super) fill: (usize, usize),
     pub(super) copy: (usize, usize),
     pub(super) at: usize,

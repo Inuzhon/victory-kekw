@@ -130,7 +130,7 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
 }
 
 /// A submission's look at what it sends up, until it has run.
-pub(super) struct Looks {
+pub(crate) struct Looks {
     found: (ID3D12Resource, usize),
     _bytes: ID3D12Resource,
     /// Per answer: the copy, and the bytes looked at.

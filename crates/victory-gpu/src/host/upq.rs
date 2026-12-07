@@ -47,7 +47,7 @@ fn bounce_size(total: u64) -> u64 {
     if total > RETAINED_BYTES { total } else { total.next_power_of_two().max(4 << 20) }
 }
 
-pub(super) struct Slot {
+pub(crate) struct Slot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     bounce: Option<(ID3D12Resource, u64)>,

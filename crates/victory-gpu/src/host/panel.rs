@@ -422,7 +422,7 @@ impl Buffers {
 }
 
 /// The panel of a presenter.
-pub(super) struct Panel {
+pub(crate) struct Panel {
     lines: Option<[String; LINES]>,
     changed: bool,
     buffers: Option<Buffers>,

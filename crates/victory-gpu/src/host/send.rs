@@ -151,7 +151,7 @@ fn make_pass(device: &ID3D12Device) -> Option<Pass> {
 }
 
 /// Memory a submission's sends come from, mapped.
-pub(super) struct Memory {
+pub(crate) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
@@ -767,7 +767,7 @@ impl Drop for RecordScratchGuard {
 }
 
 /// Where a submission's bytes are taken to.
-pub(super) struct Own {
+pub(crate) struct Own {
     memory: Memory,
     plan: PlanBuffers,
     used: u64,
