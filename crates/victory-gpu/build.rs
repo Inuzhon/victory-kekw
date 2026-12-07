@@ -19,6 +19,27 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Include unset switches in F1 by taking their names from the code at build time.
+fn environment_catalog(workspace: &Path, output: &Path) {
+    let mut names = BTreeSet::new();
+    for folder in ["apps", "crates"] {
+        let folder = workspace.join(folder);
+        println!("cargo:rerun-if-changed={}", folder.display());
+        let mut sources = Vec::new();
+        files(&folder, &mut sources);
+        for path in sources.iter().filter(|p| p.extension().is_some_and(|ext| ext == "rs")) {
+            let Ok(source) = std::fs::read_to_string(path) else { continue };
+            for word in source.split(|c: char| !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '_') {
+                if word.starts_with("VICTORY_") && !word.ends_with('_') {
+                    names.insert(word.to_owned());
+                }
+            }
+        }
+    }
+    std::fs::write(output.join("environment.txt"), names.into_iter().collect::<Vec<_>>().join("\n"))
+        .expect("writing the environment switch catalog");
+}
+
 /// Rust source without its comments, trailing spaces and blank lines.
 /// Strings, raw strings and char literals are kept as they are.
 fn code(text: &str) -> String {
@@ -247,6 +268,8 @@ fn locked(lock: &str, root: &str) -> String {
 
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo build directory"));
+    environment_catalog(&here.join("../.."), &output);
     let crates = here.join("..");
     let root = crates.join("..");
     let mut all = vec![

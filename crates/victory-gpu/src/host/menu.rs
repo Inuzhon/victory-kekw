@@ -35,13 +35,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_LBUTTON, VK_LEFT, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_HOME, VK_LBUTTON,
+    VK_LEFT, VK_MENU, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_UP,
 };
 
 use super::font::colours;
 use super::{Host, HostList, transition};
 mod layout;
 mod mods;
+mod environment;
 
 use layout::{Canvas, Category, Control, Geometry, Hit, Page, ROWS, Row};
 
@@ -535,7 +537,7 @@ const ABOUT_SAVE_QUIT: [&str; 3] = [
     "",
 ];
 /// The lines after the settings; the three that save are the last.
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "Preload shaders and restart",
     "Clear shader cache and restart",
     "Restore launch defaults",
@@ -546,9 +548,12 @@ const ACTIONS: [&str; 10] = [
     "Save and restart game",
     "Save for next start",
     mods::TITLE,
+    "Open environment",
 ];
 const MODS: usize = 9;
+const ENVIRONMENT: usize = 10;
 const ABOUT_MODS: [&str; 3] = ["LUA PACKAGES AND PALMHOOK COMPANIONS.", "CHOOSE WHICH MODS TO USE AT THE NEXT START.", ""];
+const ABOUT_ENVIRONMENT: [&str; 3] = ["Edit local VICTORY_ settings in .env.", "Changes apply on the next launch.", ""];
 /// The line that closes the menu, and the lines that save: and close the game, and start it
 /// again, and no more.
 const CLOSE: usize = 5;
@@ -573,6 +578,7 @@ fn category_of(row: usize) -> Category {
         return match row - ITEMS.len() {
             EXPORT | IMPORT => Category::Saves,
             MODS => Category::Mods,
+            ENVIRONMENT => Category::Environment,
             _ => Category::Maintenance,
         };
     };
@@ -788,9 +794,18 @@ fn shown_value(item: &Item, value: &str) -> String {
 enum MenuKey {
     Keyboard(u16),
     Pad(u16),
+    Text(u16),
 }
 
 static MENU_KEYS: Mutex<Vec<MenuKey>> = Mutex::new(Vec::new());
+static ENV_EDITOR_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Routes the title window's translated UTF-16 input while the environment editor has focus.
+pub fn settings_env_character(unit: u16) -> bool {
+    if !ENV_EDITOR_OPEN.load(Ordering::Acquire) { return false; }
+    MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Text(unit));
+    true
+}
 
 // A toggle stays pending until the frame has applied it or focus loss cancels it.
 // The input sampler can run many times before a single presented frame.
@@ -822,7 +837,7 @@ pub fn settings_pad_key(key: Option<u16>) {
                 if matches!(key, MenuKey::Pad(VK_F1)) {
                     PAD_TOGGLES.fetch_sub(1, Ordering::Release);
                 }
-                matches!(key, MenuKey::Keyboard(_))
+                !matches!(key, MenuKey::Pad(_))
             });
         }
     }
@@ -847,8 +862,8 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 12] = [VK_F1, VK_F3, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN,
-                VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, PREVIOUS_CATEGORY, NEXT_CATEGORY];
+            const WATCHED: [u16; 15] = [VK_F1, VK_F3, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN,
+                VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, PREVIOUS_CATEGORY, NEXT_CATEGORY, VK_DELETE, VK_HOME, VK_END];
             let ours = focused();
             let mut was = [false; WATCHED.len()];
             for (i, &vk) in WATCHED.iter().enumerate() {
@@ -1027,6 +1042,7 @@ pub(super) struct Menu {
     /// The key bindings list, while it is shown.
     binds: Option<binds::Binds>,
     mods: Option<mods::Page>,
+    environment: Option<environment::Environment>,
     window: usize,
     hud: [Option<&'static str>; 3],
     /// Swap-chain dimensions captured by `draw`.
@@ -1058,7 +1074,7 @@ impl Menu {
             started: values.clone(), launched: values.clone(), values, at: 0,
             note: String::new(), changed: true, overlay: Overlay::default(),
             fps_overlay: Overlay::default(), fps_text: String::new(),
-            imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None,
+            imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None, environment: None,
             window: 0, backbuffer: (0, 0), last_cursor: None, hud: [None; 3],
         };
         menu.select_category(Category::Display);
@@ -1092,11 +1108,15 @@ impl Menu {
     }
 
 fn category(&self) -> Category {
-        if self.mods.is_some() { Category::Mods } else { category_of(self.at) }
+        if self.mods.is_some() { Category::Mods }
+        else if self.environment.is_some() { Category::Environment }
+        else { category_of(self.at) }
     }
 
     fn select_category(&mut self, category: Category) {
         self.mods = None;
+        self.environment = None;
+        ENV_EDITOR_OPEN.store(false, Ordering::Release);
         self.binds = None;
         self.picking = false;
         self.note.clear();
@@ -1104,6 +1124,11 @@ fn category(&self) -> Category {
             self.activate_action(MODS, false);
             if self.mods.is_none() {
                 self.at = ITEMS.len() + MODS;
+            }
+        } else if category == Category::Environment {
+            self.activate_action(ENVIRONMENT, false);
+            if self.environment.is_none() {
+                self.at = ITEMS.len() + ENVIRONMENT;
             }
         } else if let Some(first) = self.category_rows(category).first() {
             self.at = *first;
@@ -1122,6 +1147,7 @@ fn category(&self) -> Category {
     }
 
     fn visible_rows(&self) -> (usize, Vec<usize>, usize) {
+        if let Some(environment) = &self.environment { return environment.visible(); }
         let (at, rows) = if let Some(page) = &self.mods {
             (page.at, (0..=page.catalog.packages.len()).collect::<Vec<_>>())
         } else if self.picking {
@@ -1148,11 +1174,12 @@ fn category(&self) -> Category {
     }
 
 fn view(&self) -> Page<'_> {
+        if let Some(environment) = &self.environment { return environment.view(); }
         let (first, visible, total) = self.visible_rows();
         let category = self.category();
         let mut page = Page {
             category, title: "", rows: Vec::new(), first, total,
-            about: String::new(), note: &self.note, empty: "", back: true,
+            about: String::new(), note: &self.note, empty: "", back: true, help: "",
         };
         if let Some(mods) = &self.mods {
             page.rows = visible.into_iter().map(|row| mods.row(row)).collect();
@@ -1215,6 +1242,7 @@ fn view(&self) -> Page<'_> {
         let Some(item) = ITEMS.get(self.at) else {
             return match self.at - ITEMS.len() {
                 MODS => ABOUT_MODS,
+                ENVIRONMENT => ABOUT_ENVIRONMENT,
                 PRELOAD => ABOUT_PRELOAD,
                 CLEAR => ABOUT_CLEAR,
                 EXPORT => ABOUT_EXPORT,
@@ -1350,6 +1378,12 @@ fn view(&self) -> Page<'_> {
 
     /// Writes the changed values over those in the settings file.
     fn save(&mut self) -> bool {
+        if let Some(path) = env_path(victory_core::envfile::ACTIVE_PATH) {
+            let changes = ITEMS.iter().enumerate().filter(|(i, _)| self.values[*i] != self.started[*i])
+                .map(|(i, item)| (item.var, Some(self.values[i].as_str())));
+            let result = victory_core::envfile::edit(&path, changes);
+            return self.report_save(&path, result);
+        }
         let Some(path) = settings_file() else {
             self.note = "NO FOLDER FOR THE SETTINGS FILE".to_owned();
             return false;
@@ -1406,7 +1440,11 @@ fn view(&self) -> Page<'_> {
     }
 
     fn save_to(&mut self, path: &Path) -> bool {
-        match self.write_settings(path) {
+        self.report_save(path, self.write_settings(path))
+    }
+
+    fn report_save(&mut self, path: &Path, result: io::Result<()>) -> bool {
+        match result {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -1587,6 +1625,12 @@ fn view(&self) -> Page<'_> {
 
     /// Removes the settings file: the launcher's own settings at the next start.
     fn reset(&mut self) {
+        if let Some(environment) = env_path(victory_core::envfile::ACTIVE_PATH)
+            && let Err(error) = victory_core::envfile::edit(&environment, ITEMS.iter().map(|item| (item.var, None))) {
+            tracing::warn!(path = %environment.display(), %error, "settings menu: .env reset failed");
+            self.note = "COULD NOT RESET .ENV".to_owned();
+            return;
+        }
         if let Some(path) = settings_file() {
             self.reset_at(&path);
         } else {
@@ -1617,6 +1661,8 @@ fn view(&self) -> Page<'_> {
     /// Closes the F1 menu and clears transient menu state.
     fn close_menu(&mut self) {
         self.mods = None;
+        self.environment = None;
+        ENV_EDITOR_OPEN.store(false, Ordering::Release);
         crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
         crate::SETTINGS_MENU_WHEEL.store(0, Ordering::Relaxed);
         self.note.clear();
@@ -1661,7 +1707,8 @@ fn view(&self) -> Page<'_> {
 
     /// Updates hover selection only when the cursor actually moved (`!= last_cursor`).
     fn handle_hover(&mut self, cursor: Option<(u32, u32)>) -> Option<Hit> {
-        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some())
+            || self.environment.as_ref().is_some_and(environment::Environment::editing) {
             return None;
         }
         let Some(pos) = cursor else {
@@ -1672,7 +1719,11 @@ fn view(&self) -> Page<'_> {
         if self.last_cursor != Some(pos) {
             self.last_cursor = Some(pos);
             if let Some(Hit::Row(row, _)) = hit {
-                let row_changed = if let Some(page) = &mut self.mods {
+                let row_changed = if let Some(page) = &mut self.environment {
+                    let changed = page.at != row;
+                    page.at = row;
+                    changed
+                } else if let Some(page) = &mut self.mods {
                     let changed = page.at != row;
                     page.at = row;
                     changed
@@ -1715,6 +1766,18 @@ fn view(&self) -> Page<'_> {
     /// Runs Enter / Left-Click logic for main-menu action index `action` (`0..ACTIONS.len()`).
     fn activate_action(&mut self, action: usize, confirmed: bool) {
         match action {
+            ENVIRONMENT => {
+                let path = env_path(victory_core::envfile::ACTIVE_PATH)
+                    .or_else(|| victory_home().map(|home| home.join(".env")));
+                match path.map(environment::Environment::open).transpose() {
+                    Ok(Some(page)) => { self.environment = Some(page); self.note.clear(); }
+                    Ok(None) => self.note = "NO LOCATION FOR .ENV".into(),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read .env");
+                        self.note = format!("Could not open .env: {error}");
+                    }
+                }
+            }
             MODS => match mods::Page::open() {
                 Ok(page) => { self.mods = Some(page); self.note.clear(); }
                 Err(error) => {
@@ -1769,7 +1832,8 @@ fn view(&self) -> Page<'_> {
 
     /// Handles a Left-Click at optional box hit `hit`.
     fn handle_left_click(&mut self, hit: Option<Hit>) {
-        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
+        if self.binds.as_ref().is_some_and(|b| b.waiting.is_some())
+            || self.environment.as_ref().is_some_and(environment::Environment::editing) {
             return;
         }
         let confirmed = [CONFIRM_PRELOAD, CONFIRM_CLEAR, CONFIRM_IMPORT].contains(&self.note.as_str());
@@ -1789,7 +1853,11 @@ fn view(&self) -> Page<'_> {
             Some(Hit::Row(row, step)) => (row, step),
             None => { self.changed |= confirmed; return; }
         };
-        if let Some(page) = &mut self.mods {
+        if let Some(page) = &mut self.environment {
+            page.at = row;
+            page.select();
+            ENV_EDITOR_OPEN.store(page.editing(), Ordering::Release);
+        } else if let Some(page) = &mut self.mods {
             page.at = row;
             let state = (step != 0).then_some(step > 0);
             if page.activate(state) { self.mods = None; }
@@ -1837,7 +1905,11 @@ fn view(&self) -> Page<'_> {
         if self.binds.as_ref().is_some_and(|b| b.waiting.is_some()) {
             return;
         }
-        if self.mods.take().is_some() || self.binds.take().is_some() {
+        if let Some(page) = &mut self.environment && page.editing() {
+            page.key(VK_ESCAPE);
+            ENV_EDITOR_OPEN.store(false, Ordering::Release);
+            self.changed = true;
+        } else if self.mods.take().is_some() || self.binds.take().is_some() {
             self.note.clear();
             self.changed = true;
         } else if self.picking {
@@ -1857,7 +1929,9 @@ fn view(&self) -> Page<'_> {
         let dir = if notches > 0 { -1 } else { 1 };
         let count = notches.unsigned_abs().min(64);
         for _ in 0..count {
-            if let Some(page) = &mut self.mods {
+            if let Some(page) = &mut self.environment {
+                page.step(dir);
+            } else if let Some(page) = &mut self.mods {
                 page.step(dir);
             } else if self.picking {
                 let n = self.imports.len() + 1;
@@ -1907,8 +1981,24 @@ fn view(&self) -> Page<'_> {
                 MenuKey::Keyboard(vk) => vk,
                 MenuKey::Pad(vk) if focused() && generation == PAD_GENERATION.load(Ordering::Acquire) => vk,
                 MenuKey::Pad(_) => continue,
+                MenuKey::Text(unit) => {
+                    if let Some(page) = &mut self.environment {
+                        page.character(unit);
+                        self.changed = true;
+                    }
+                    continue;
+                }
             };
             let open = Self::open();
+            if open && vk != VK_F1
+                && let Some(page) = &mut self.environment
+                && page.editing() {
+                page.key(if vk == VK_RBUTTON { VK_ESCAPE } else { vk });
+                ENV_EDITOR_OPEN.store(page.editing(), Ordering::Release);
+                self.changed = true;
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                continue;
+            }
             if open && vk == VK_ESCAPE && self.mods.take().is_some() {
                 self.note.clear();
                 self.changed = true;
@@ -1976,6 +2066,13 @@ fn view(&self) -> Page<'_> {
             }
             if vk == VK_RBUTTON {
                 self.handle_right_click();
+                pending_hit = cursor.and_then(|pos| self.hit_test(pos));
+                continue;
+            }
+            if let Some(page) = &mut self.environment {
+                page.key(vk);
+                ENV_EDITOR_OPEN.store(page.editing(), Ordering::Release);
+                self.changed = true;
                 pending_hit = cursor.and_then(|pos| self.hit_test(pos));
                 continue;
             }
@@ -2780,7 +2877,7 @@ mod tests {
         Menu {
             started: values.clone(), launched: values.clone(), values, at: item(WINDOW_MODE),
             note: String::new(), changed: false, overlay: Overlay::default(), fps_overlay: Overlay::default(),
-            fps_text: String::new(), imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None,
+            fps_text: String::new(), imports: Vec::new(), import_at: 0, picking: false, binds: None, mods: None, environment: None,
             window: 0, backbuffer: (1920, 1080), last_cursor: None, hud: [None; 3],
         }
     }

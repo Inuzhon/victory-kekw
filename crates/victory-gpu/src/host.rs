@@ -7434,7 +7434,7 @@ mod lazy;
 mod membench;
 pub(crate) mod gaps;
 mod menu;
-pub use menu::{settings_pad_capture, settings_pad_key};
+pub use menu::{settings_env_character, settings_pad_capture, settings_pad_key};
 mod panel;
 mod modlayer;
 pub(crate) mod place;

@@ -25,15 +25,16 @@ pub(super) enum Category {
     Rays,
     Controls,
     Performance,
+    Environment,
     Mods,
     Saves,
     Maintenance,
 }
 
 impl Category {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Display, Self::Picture, Self::Frames, Self::Rays, Self::Controls,
-        Self::Performance, Self::Mods, Self::Saves, Self::Maintenance,
+        Self::Performance, Self::Environment, Self::Mods, Self::Saves, Self::Maintenance,
     ];
 
     fn title(self) -> &'static str {
@@ -44,6 +45,7 @@ impl Category {
             Self::Rays => "Ray tracing",
             Self::Controls => "Controls",
             Self::Performance => "Performance",
+            Self::Environment => "Environment",
             Self::Mods => "MODS",
             Self::Saves => "Saves",
             Self::Maintenance => "Maintenance",
@@ -170,6 +172,7 @@ pub(super) struct Page<'a> {
     pub note: &'a str,
     pub empty: &'a str,
     pub back: bool,
+    pub help: &'a str,
 }
 
 type Colour = u32;
@@ -304,14 +307,17 @@ impl Canvas {
             let y = area.1;
             if row.selected { ui.fill(area, FOCUS); }
             let choice = row.control == Control::Choice;
-            let label_right = if choice || !row.value.is_empty() { LESS - 8 } else { RIGHT - 136 };
+            let environment = page.category == Category::Environment;
+            let label_right = if environment { 632 } else if choice || !row.value.is_empty() { LESS - 8 } else { RIGHT - 136 };
             ui.line(Area(LIST + 12, y, label_right - LIST - 12, ROW_HEIGHT), &row.label, Type::Body, TEXT, DT_LEFT);
             if choice {
                 let colour = if row.selected { ACCENT } else { MUTED };
                 ui.line(Area(LESS, y, 28, ROW_HEIGHT), "‹", Type::Section, colour, DT_CENTER);
                 ui.line(Area(MORE, y, 28, ROW_HEIGHT), "›", Type::Section, colour, DT_CENTER);
             }
-            ui.line(Area(LESS + 28, y, MORE - LESS - 28, ROW_HEIGHT), &row.value, Type::Body, TEXT, DT_CENTER);
+            let value_area = if environment { Area(644, y, RIGHT - 656, ROW_HEIGHT) }
+                else { Area(LESS + 28, y, MORE - LESS - 28, ROW_HEIGHT) };
+            ui.line(value_area, &row.value, Type::Body, TEXT, if environment { DT_RIGHT } else { DT_CENTER });
             ui.line(Area(MORE + 32, y, RIGHT - MORE - 44, ROW_HEIGHT), row.state, Type::Small,
                 if row.state == "Restart required" { ACCENT } else { MUTED }, DT_RIGHT);
             if !row.selected { ui.fill(Area(LIST + 12, y + ROW_HEIGHT - 1, RIGHT - LIST - 24, 1), LINE); }
@@ -333,7 +339,9 @@ impl Canvas {
         ui.line(Area(LIST + 12, 483, RIGHT - LIST - 24, 21), page.note, Type::Small, ACCENT, DT_LEFT);
 
         let pad = crate::settings_pad_mode() != crate::SettingsPadMode::Off;
-        let help = if pad {
+        let help = if !page.help.is_empty() {
+            page.help
+        } else if pad {
             "LB / RB  Section      D-pad  Select / adjust      A  Open      B  Back"
         } else if page.back {
             "Q / E  Section      ↑ / ↓  Select      ← / →  Adjust      Enter  Open      Esc  Back"
@@ -427,6 +435,7 @@ mod tests {
             note: "",
             empty: "",
             back: false,
+            help: "",
         };
         let canvas = Canvas::menu((WIDTH as u32, HEIGHT as u32), &page).expect("menu DIB");
         let pixels = canvas.pixels();

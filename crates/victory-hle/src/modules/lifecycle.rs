@@ -895,6 +895,9 @@ extern "system" fn window_proc(
     // message goes on to the title's own procedure as before.
     let _ = super::gameinput::mnk::note_button(message, wparam);
     let f1_open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    if f1_open && message == wm::WM_CHAR && victory_gpu::settings_env_character(wparam as u16) {
+        return 0;
+    }
     let mod_owned = victory_mods::active()
         && mod_owns_message(hwnd, message, wparam, lparam, f1_open, victory_mods::input::key_captured);
     match message {
