@@ -114,6 +114,9 @@ enum Shaders {
         /// Also write the translated shader as `<name>__<hash16>.<Stage>.dxil`.
         #[arg(long)]
         dxil: bool,
+        /// Write the translated shader's user data, samplers and acceleration structure bindings.
+        #[arg(long, requires = "dxil")]
+        bindings: bool,
     },
 }
 
@@ -232,12 +235,12 @@ fn run(cli: Cli) -> Result<()> {
                 let rows = rows(&naming)?;
                 print!("{}", shaders::show(shaders::resolve(&rows, &query)?, isa)?);
             }
-            Shaders::Dump { queries, out, naming, isa, dxil } => {
+            Shaders::Dump { queries, out, naming, isa, dxil, bindings } => {
                 let dir = out::prepare(&out)?;
                 let rows = rows(&naming)?;
                 for query in &queries {
                     let row = shaders::resolve(&rows, query)?;
-                    for path in shaders::dump(row, &dir, isa, dxil)? {
+                    for path in shaders::dump(row, &dir, isa, dxil, bindings)? {
                         println!("{}", path.display());
                     }
                 }

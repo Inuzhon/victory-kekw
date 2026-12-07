@@ -549,7 +549,7 @@ pub fn show(row: &Row, isa: bool) -> Result<String> {
 /// Writes a container's bytes into `dir` as `<name>__<hash16>.bin` and, as
 /// asked, its listing (`.isa.txt`) and translated DXIL (`.<Stage>.dxil`).
 /// Returns the files written.
-pub fn dump(row: &Row, dir: &Path, isa: bool, dxil: bool) -> Result<Vec<PathBuf>> {
+pub fn dump(row: &Row, dir: &Path, isa: bool, dxil: bool, bindings: bool) -> Result<Vec<PathBuf>> {
     let bytes = row.container()?;
     let stem = format!("{}__{}", row.slug(), row.hash16);
     let mut written = Vec::new();
@@ -577,11 +577,26 @@ pub fn dump(row: &Row, dir: &Path, isa: bool, dxil: bool) -> Result<Vec<PathBuf>
             written.push(path);
         }
         if dxil {
+            // Same offline host settings as `victory translate`. Use the
+            // runtime translator here, including its per-container lowering.
+            if let Ok(limit) = std::env::var("VICTORY_VIEW_LIMIT") {
+                victory_shader::emit::set_view_heap_limit(limit.parse().context("VICTORY_VIEW_LIMIT")?);
+            }
+            if let Ok(lanes) = std::env::var("VICTORY_HOST_MAX_WAVE") {
+                victory_shader::emit::set_host_max_wave(lanes.parse().context("VICTORY_HOST_MAX_WAVE")?);
+            }
+            victory_shader::emit::set_view_remap(std::env::var_os("VICTORY_VIEW_REMAP").is_some_and(|v| v == "1"));
             match victory_shader::emit::translate(&bytes) {
                 Ok(host) => {
                     let path = dir.join(format!("{stem}.{}.dxil", stage_name(host.stage)));
                     crate::out::check_file(&path)?;
                     std::fs::write(&path, &host.dxil).with_context(|| format!("writing {}", path.display()))?;
+                    if bindings {
+                        let info = path.with_extension("bindings.txt");
+                        crate::out::check_file(&info)?;
+                        std::fs::write(&info, binding_summary(&host)).with_context(|| format!("writing {}", info.display()))?;
+                        written.push(info);
+                    }
                     written.push(path);
                 }
                 Err(e) => eprintln!("{}: no DXIL: {e}", row.hash16),
@@ -589,6 +604,20 @@ pub fn dump(row: &Row, dir: &Path, isa: bool, dxil: bool) -> Result<Vec<PathBuf>
         }
     }
     Ok(written)
+}
+
+fn binding_summary(host: &victory_shader::emit::HostShader) -> String {
+    let mut text = format!("user-dwords\t{}\n", host.user_data_dwords());
+    for data in &host.user_data {
+        text.push_str(&format!("user\t{}\t{}\t{:?}\t{}\n", data.index, data.slot, data.root, data.dword));
+    }
+    for (index, [a, b, c, d]) in host.samplers.iter().enumerate() {
+        text.push_str(&format!("sampler\t{index}\t{a:08x}\t{b:08x}\t{c:08x}\t{d:08x}\n"));
+    }
+    for &(register, table, dword) in &host.ray_queries.tlas_srvs {
+        text.push_str(&format!("tlas\t{register}\t{table}\t{dword}\n"));
+    }
+    text
 }
 
 #[cfg(test)]

@@ -33,6 +33,10 @@ A name can belong to many containers (one a build of the shader): `find`
 lists them by hash, `show` and `dump` want the hash when a name is not
 unique. `dump` writes `<name>__<hash16>.bin`, with `--isa` the listing as
 `.isa.txt` and with `--dxil` the translated shader as `.<Stage>.dxil`.
+For `--dxil`, set `VICTORY_HOST_MAX_WAVE`, `VICTORY_VIEW_LIMIT` and
+`VICTORY_VIEW_REMAP` to reproduce a host's shader translation offline.
+Add `--bindings` to write the user-data slots, immediate samplers and
+top-level acceleration structure bindings of that translation.
 
 ## A captured frame
 
