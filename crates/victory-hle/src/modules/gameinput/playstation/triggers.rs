@@ -34,7 +34,7 @@ impl Triggers {
 
     /// The title sends changes, possibly for just one side. A release lets
     /// GameInput drive that side again.
-    pub(super) fn updated(self, changes: Self) -> Self {
+    pub(crate) fn updated(self, changes: Self) -> Self {
         let update = |previous, change| match change {
             UNSET => previous,
             OFF => UNSET,
