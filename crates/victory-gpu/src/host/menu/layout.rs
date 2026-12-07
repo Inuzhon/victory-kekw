@@ -207,14 +207,16 @@ pub(super) struct Canvas {
 
 impl Canvas {
     fn new(size: (u32, u32), logical: (i32, i32)) -> Option<Self> {
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size.0 as i32,
-            biHeight: -(size.1 as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size.0 as i32,
+                biHeight: -(size.1 as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
             ..Default::default()
         };
         // SAFETY: local DIB descriptor and out pointer. The DIB belongs to this DC until Drop.

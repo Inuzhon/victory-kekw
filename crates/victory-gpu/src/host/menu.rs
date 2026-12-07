@@ -144,8 +144,6 @@ const ABOUT_S_RES: [&str; 3] = [
 ];
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
-/// The last line of the box: where this build comes from.
-
 /// A setting: the variable, its name in the menu, the values it takes
 /// (`""`: not set, the build's own default), and whether a change applies at once.
 struct Item {
@@ -1279,8 +1277,6 @@ fn view(&self) -> Page<'_> {
         self.note = if b.set(name, &key) { format!("{label}: {}", key.to_ascii_uppercase()) } else { "COULD NOT SAVE BINDINGS.INI".to_owned() };
         self.changed = true;
     }
-
-    /// The list IMPORT SAVE opens, in the box's lines.
 
     /// Changes item `i` by `step` (+1 / -1) through its values, and the one it started with if
     /// the list lacks it (set by hand, as `VICTORY_AMBIENT=1.5`): after the last one.
