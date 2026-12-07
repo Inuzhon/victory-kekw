@@ -248,6 +248,9 @@ pub(crate) struct Play {
     /// The title's executable. Without it: `game_scarlett_master.exe` beside
     /// this program, else in the current folder.
     exe: Option<PathBuf>,
+    /// Local settings file. Defaults to the active profile or checkout's .env.
+    #[arg(long, value_name = "FILE")]
+    env_file: Option<PathBuf>,
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
@@ -282,6 +285,9 @@ pub(crate) struct Play {
     /// Frames a second at most (30: the title's own rate; 1000: no cap).
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    /// A launcher default for a switch, overridden by the saved profile or --set.
+    #[arg(long = "set-default", value_name = "NAME=VALUE")]
+    defaults: Vec<String>,
     /// Add or override a switch, as often as needed: `--set VICTORY_X=1`.
     #[arg(long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
@@ -574,12 +580,18 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn overrides(values: &[String]) -> impl Iterator<Item = (&str, &str)> {
+    values.iter().filter_map(|s| s.split_once('=')).map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| !key.is_empty() && !key.contains('\0') && !value.contains('\0'))
+}
+
 /// The settings of a start and whether it is the Series S profile: the
-/// options, what the menu saved over them (`menu`), `--set` over both.
+/// options and launcher defaults, the saved profile, and explicit `--set` switches.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
+    let series_s = saved("VICTORY_MENU_CONSOLE").filter(|c| matches!(*c, "series-s" | "series-x"))
+        .map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
@@ -612,6 +624,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         .unwrap_or(o.fps);
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    s.extend(overrides(&o.defaults).map(|(k, v)| (k.to_owned(), v.to_owned())));
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     if !series_s {
         match res {
@@ -680,11 +693,11 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
-    for (k, v) in o.more.iter().filter_map(|m| m.split_once('=')) {
-        if k.trim() == "VICTORY_TEXTURE_ROOM_PERCENT" {
+    for (k, v) in overrides(&o.more) {
+        if k == "VICTORY_TEXTURE_ROOM_PERCENT" {
             s.remove("VICTORY_FRAMEGEN_ROOM_RESERVE");
         }
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+        s.insert(k.to_owned(), v.to_owned());
     }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
@@ -1386,10 +1399,41 @@ fn needs_pipelines(pipelines: &Path) -> bool {
 /// log file (`VICTORY_LOG_FILE`). Called first thing, before any thread of
 /// ours is started and before logging is set up.
 pub(crate) fn prepare(o: &Play) -> Result<Ready> {
+    use victory_core::envfile;
     let program = std::env::current_exe().context("this program's own path")?;
     let here = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let env_file = local_env_path(o, &here)?;
+    let mut local = envfile::read(&env_file).with_context(|| format!("reading {}", env_file.display()))?;
+    if let Some(directory) = env_file.parent() {
+        for key in ["VICTORY_HOME", "VICTORY_CONFIG", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR",
+                    "VICTORY_DATA_DIR", "VICTORY_BENCH_CACHE_ROOT", "VICTORY_STREAMLINE_DIR",
+                    "VICTORY_FIDELITYFX_DIR", "VICTORY_MODS_DIR", "VICTORY_LIBRARY_DIR"] {
+            if let Some(value) = local.get_mut(key)
+                && !value.is_empty() && Path::new(value).is_relative() {
+                *value = directory.join(value.as_str()).to_string_lossy().into_owned();
+            }
+        }
+    }
+    // Paths and device settings are needed before opening the profile or probing a GPU.
+    // SAFETY: this is the launcher's startup, before any of its threads have started.
+    unsafe {
+        for (key, value) in overrides(&o.defaults) {
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+            }
+        }
+        for (key, value) in &local {
+            if value.is_empty() { std::env::remove_var(key); }
+            else { std::env::set_var(key, value); }
+        }
+        for (key, value) in overrides(&o.more) {
+            std::env::set_var(key, value);
+        }
+    }
     let exe = match &o.exe {
         Some(exe) => exe.clone(),
+        None if let Some(dir) = std::env::var_os("VICTORY_GAME_DIR").filter(|dir| !dir.is_empty()) =>
+            PathBuf::from(dir).join(GAME),
         None => [here.join(GAME), PathBuf::from(GAME)].into_iter().find(|p| p.is_file()).with_context(|| {
             format!(
                 "no {GAME} beside this program ({}): put the program into your own dump's folder, \
@@ -1412,7 +1456,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
-    let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    menu.extend(local);
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1496,10 +1541,15 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
+    s.insert(envfile::ACTIVE_PATH.to_owned(), env_file.to_string_lossy().into_owned());
     set_restart(&mut s, &program, &exe, o);
     let log = log_file(&home.join("logs"))?;
     let console = if series_s { "series-s" } else { "series-x" };
-    let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let line: Vec<String> = s.iter().map(|(key, value)| {
+        let private = ["_PASSWORD", "_SECRET", "_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN"]
+            .iter().any(|ending| key.ends_with(ending));
+        format!("{key}={}", if private { "<set>" } else { value.as_str() })
+    }).collect();
     let mods_line = if mods.is_empty() {
         String::new()
     } else {
@@ -1527,6 +1577,25 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     keep_ram();
     Ok(Ready { exe, series_s, warmup_mark, preload_mark })
+}
+
+fn local_env_path(options: &Play, executable_dir: &Path) -> Result<PathBuf> {
+    let explicit = options.env_file.clone().or_else(|| {
+        std::env::var_os(victory_core::envfile::ACTIVE_PATH).filter(|v| !v.is_empty()).map(PathBuf::from)
+    });
+    if let Some(path) = explicit {
+        return std::path::absolute(path).context("resolving the .env file");
+    }
+    if let Some(home) = victory_core::config::home_override() {
+        return std::path::absolute(home.join(".env")).context("resolving the profile's .env file");
+    }
+    if executable_dir.join(".env").is_file() {
+        return Ok(executable_dir.join(".env"));
+    }
+    if let Some(checkout) = executable_dir.ancestors().find(|dir| dir.join("apps/victory/Cargo.toml").is_file()) {
+        return Ok(checkout.join(".env"));
+    }
+    Ok(home()?.join(".env"))
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1571,6 +1640,11 @@ fn keep_ram() {
 /// A variable already set stays as it is, and a start's `--set` is not known here (as a
 /// `preload` that `play` runs gets those through the environment it already has).
 pub(crate) fn apply_defaults() {
+    // Play passed the complete resolved environment to this preload process.
+    if std::env::var_os(victory_core::envfile::ACTIVE_PATH).is_some()
+        && std::env::var_os("VICTORY_MENU_PLAY").is_some() {
+        return;
+    }
     #[derive(clap::Parser)]
     struct Plain {
         #[command(flatten)]
@@ -1599,7 +1673,12 @@ fn quoted(text: &str) -> String {
 /// `--dlss`, `--framegen`, `--set` ...) are kept. Values saved in the F1 menu
 /// still win over them, as at every start. A preload is not asked again.
 fn restart_args(o: &Play) -> String {
-    let mut args = vec!["play".to_owned(), "$env:VICTORY_MENU_EXE".to_owned()];
+    let mut args = vec!["play".to_owned()];
+    // An explicitly named title stays pinned. Otherwise re-read VICTORY_GAME_DIR
+    // from .env, just as a new launcher invocation does.
+    if o.exe.is_some() {
+        args.push("$env:VICTORY_MENU_EXE".to_owned());
+    }
     if o.series_s {
         args.push("--series-s".to_owned());
     }
@@ -1613,8 +1692,10 @@ fn restart_args(o: &Play) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
-    for more in &o.more {
-        args.extend(["--set".to_owned(), quoted(more)]);
+    for (flag, values) in [("--set-default", &o.defaults), ("--set", &o.more)] {
+        for value in values {
+            args.extend([flag.to_owned(), quoted(value)]);
+        }
     }
     args.join(" ")
 }
@@ -1780,6 +1861,7 @@ mod tests {
     fn options() -> Play {
         Play {
             exe: None,
+            env_file: None,
             series_s: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
@@ -1788,6 +1870,7 @@ mod tests {
             no_framegen_ready: false,
             fg_type: "auto".to_owned(),
             fps: 1000,
+            defaults: Vec::new(),
             more: Vec::new(),
             preload: false,
         }
@@ -1833,6 +1916,7 @@ mod tests {
         let mut settings = BTreeMap::new();
         for (ready, disabled) in [(false, false), (true, false), (true, true)] {
             let o = Play {
+                exe: Some(title.to_path_buf()),
                 framegen_ready: ready,
                 no_framegen_ready: disabled,
                 ..options()
@@ -1862,7 +1946,7 @@ mod tests {
             play: Play,
         }
         let first = [
-            "x", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
+            "x", "title.exe", "--series-s", "--dlss", "performance", "--framegen", "2", "--fg-type", "dlss", "--set", "VICTORY_MFG_UNLOCKER=1", "--set",
             "VICTORY_X=a b's", "--preload",
         ];
         let o = Line::try_parse_from(first).unwrap().play;
@@ -1887,13 +1971,13 @@ mod tests {
         }
         words.push(word);
         assert_eq!(words[1], "$env:VICTORY_MENU_EXE");
-        let again = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(2))).unwrap().play;
+        let again = Line::try_parse_from(std::iter::once("x".to_owned()).chain(words.into_iter().skip(1))).unwrap().play;
         assert_eq!(restart_args(&again), args);
         assert!(o.preload && !again.preload);
         let plain = Line::try_parse_from(["x"]).unwrap().play;
         assert_eq!(
             restart_args(&plain),
-            r"play $env:VICTORY_MENU_EXE --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
+            r"play --res '1440' --dlss 'quality' --fg-type 'auto' --fps 1000"
         );
         let ready = Line::try_parse_from(["x", "--framegen-ready"]).unwrap().play;
         assert_eq!(restart_args(&ready).split_whitespace().filter(|arg| *arg == "--framegen-ready").count(), 1);
@@ -2083,6 +2167,31 @@ mod tests {
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
         assert_eq!(get("VICTORY_BVH_BUILDER"), None);
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
+    }
+
+    #[test]
+    fn dotenv_overrides_the_old_profile_and_launcher_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        victory_core::envfile::edit(&env, [
+            ("VICTORY_MENU_CONSOLE", Some("series-x")),
+            ("VICTORY_MENU_RES", Some("1080to1440")),
+            ("VICTORY_FULLSCREEN", Some("stretch")),
+            ("VICTORY_WC_NO_BACK", Some("0")),
+        ]).unwrap();
+        let mut menu = parse_menu("VICTORY_MENU_CONSOLE=series-s\nVICTORY_WC_NO_BACK=1\n");
+        menu.extend(victory_core::envfile::read(&env).unwrap());
+        let mut options = options();
+        options.series_s = true;
+        options.defaults.push("VICTORY_WC_NO_BACK=1".into());
+        let (resolved, series_s) = settings(&options, &menu, Some(Path::new("x")));
+        assert!(!series_s);
+        assert_eq!(resolved["VICTORY_RENDER_1080P"], "1");
+        assert_eq!(resolved["VICTORY_FULLSCREEN"], "stretch");
+        assert_eq!(resolved["VICTORY_WC_NO_BACK"], "0");
+        assert!(restart_args(&options).contains("--set-default 'VICTORY_WC_NO_BACK=1'"));
+        options.more.push("VICTORY_WC_NO_BACK=1".into());
+        assert_eq!(settings(&options, &menu, None).0["VICTORY_WC_NO_BACK"], "1");
     }
 
     #[test]
