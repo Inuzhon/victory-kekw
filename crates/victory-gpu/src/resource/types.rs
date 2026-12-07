@@ -170,7 +170,7 @@ pub(crate) struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 #[cfg(windows)]
-pub(crate) struct HostTexture {
+pub struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// Created with both the uint UAV and RGB9E5 SRV formats in its cast list.

@@ -119,7 +119,7 @@ impl Sample {
 
 /// Samples recorded before and after the last upscale in a single list.
 #[derive(Default)]
-pub(crate) struct Recording {
+pub struct Recording {
     before: Vec<Sample>,
     after: Vec<Sample>,
     upscales: u32,

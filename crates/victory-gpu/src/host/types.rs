@@ -284,6 +284,7 @@ pub(crate) struct Deferred {
     /// submits the list.
     pub(super) kept: Vec<windows::core::IUnknown>,
     /// Frame generation snapshots cannot be reused while this list can write them.
+    #[allow(dead_code)] // DLSS-only path
     pub(super) fg_snapshots: Vec<std::sync::Arc<crate::streamline::FgSnapshot>>,
     /// The pipelines and root signatures [`HostList::bind_pipeline`] kept, by address.
     pub(super) bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,

@@ -447,7 +447,7 @@ impl Stage {
     }
 }
 
-pub(crate) struct HostPipeline {
+pub struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).

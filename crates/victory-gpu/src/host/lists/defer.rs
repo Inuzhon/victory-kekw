@@ -599,6 +599,7 @@ pub(crate) fn keep(&self, object: &impl Interface) {
     }
 }
 
+#[allow(dead_code)] // DLSS-only path
 pub(crate) fn keep_fg_snapshot(&self, snapshot: std::sync::Arc<crate::streamline::FgSnapshot>) {
     self.deferred().fg_snapshots.push(snapshot);
 }

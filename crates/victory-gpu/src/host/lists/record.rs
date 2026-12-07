@@ -653,6 +653,7 @@ pub(crate) fn record_framegen_camera(
 }
 
 /// The list recorded upscaling `id` (`crate::streamline`).
+#[allow(dead_code)] // called by the DLSS path, which this build may not include
 pub(crate) fn mark_upscale(&self, id: u64) {
     if crate::streamline::fsr::ml_active() {
         self.record_framegen_camera(|camera| camera.mark_upscale());

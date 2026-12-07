@@ -45,6 +45,7 @@ pub(crate) fn output_written(resource: This) {
 
 /// Sends what the title submitted (the line of submissions first) and
 /// settles it, before a library lets go of resources the GPU may still use.
+#[allow(dead_code)] // called by the DLSS path, which this build may not include
 pub(crate) fn finish_submitted() {
     crate::queue::before_sync();
     crate::host::settle_for_fence();
