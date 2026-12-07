@@ -1,4 +1,4 @@
-use super::format_biggest_groups;
+use super::super::format_biggest_groups;
 use std::collections::HashMap;
 
 /// One allocation of `kind`, `whole` bytes wide, holding `committed`
