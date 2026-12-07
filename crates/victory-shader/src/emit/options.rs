@@ -82,7 +82,6 @@ pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigEl
 /// late one because the switch is off, left with it because they write
 /// depth, stencil or coverage. (Translations served from the shader cache are not
 /// counted: a first run with the switch on translates every program anew.)
-#[cfg(test)]
 pub fn early_depth_counts() -> [u64; 3] {
     EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -219,7 +218,6 @@ pub fn clear_glass_reflection_misses() -> bool {
 /// The name of every `VICTORY_*` switch the translator's source reads (found
 /// by `build.rs`; its tests' own among them). For whoever keys a cache on a
 /// translation, to notice a switch that is not in the key yet.
-#[cfg(test)]
 pub fn switches() -> impl Iterator<Item = &'static str> {
     env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
 }

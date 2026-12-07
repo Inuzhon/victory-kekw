@@ -1,3 +1,5 @@
+#![allow(dead_code)] // read by the mouse hook, whose callers may be feature-gated
+
 use super::*;
 
 pub fn take_menu_hover_cursor_if_moved() -> Option<[f32; 2]> {

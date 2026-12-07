@@ -1,3 +1,5 @@
+#![allow(dead_code)] // read by the mouse hook, whose callers may be feature-gated
+
 use super::*;
 
 pub(crate) fn module() -> HleModule {
