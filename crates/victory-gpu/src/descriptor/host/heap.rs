@@ -3227,6 +3227,7 @@ pub(super) fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
 /// Makes every slot whose view names the console structure at
 /// `console_va` a view of the host structure at `host_va` (just built,
 /// or made again in a larger buffer).
+#[allow(dead_code)] // called through refresh_tlas_views by the hardware ray tracing path
 pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
     if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
         return;

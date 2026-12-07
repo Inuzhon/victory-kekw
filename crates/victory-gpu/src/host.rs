@@ -88,7 +88,7 @@ impl Host {
 mod tests;
 
 /// A host command list and its allocator, always used together.
-pub(crate) struct HostList {
+pub struct HostList {
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.

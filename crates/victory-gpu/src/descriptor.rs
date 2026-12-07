@@ -1207,6 +1207,7 @@ pub(crate) fn constant_slots_batch(
 /// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
 /// from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
 #[cfg(windows)]
+#[allow(dead_code)] // called by the hardware ray tracing path, which this build may not include
 pub(crate) fn refresh_tlas_views(
     console_va: u64,
     host_va: u64,
