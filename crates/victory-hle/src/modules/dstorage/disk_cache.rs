@@ -2,6 +2,8 @@
 //! An atomic rename publishes a complete block. A second game process can read
 //! the store while the first holds its writer lock. The storage worker can always
 //! fall back to the original file, including while the index is being built.
+#![allow(dead_code)] // used by the diagnostics-only cache paths
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,8 +21,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) type Key = blake3::Hash;
-const MAX_FILES: usize = 32_768;
+#[allow(dead_code)]
+pub(crate) const MAX_FILES: usize = 32_768;
 const WRITE_QUEUE_BYTES: usize = 32 << 20;
+#[allow(dead_code)]
 const FREE_RESERVE: u64 = 2 << 30;
 const CHECKSUM_BYTES: usize = 32;
 
